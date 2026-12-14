@@ -1,8 +1,7 @@
 # This file is developed by Amin Darabi as part of the project of
 # the course "Geometric Modeling and shape analysis" (IFT6113) at the
 # Université de Montréal (UdeM) in Fall 2024.
-"""
-Screened Poisson Surface Reconstruction in pure NumPy / SciPy.
+"""Screened Poisson Surface Reconstruction in pure NumPy / SciPy.
 
 A compact re-implementation of Screened Poisson Surface Reconstruction
 (Kazhdan & Hoppe, 2013), written to be read and compared against the
@@ -45,13 +44,16 @@ samples, and the surface is extracted with marching tetrahedra (vertices
 refined by one regula falsi step) instead of marching cubes: about 3x more
 triangles, and possibly small cracks between leaves of different depths.
 
-Example
+Example:
 -------
 >>> from repsr.psr import poisson_reconstruction
 >>> vertices, triangles, densities = poisson_reconstruction(
 ...     points, normals, depth=8, point_weight=10.0)
+
 """
 
+import argparse
+import sys
 from itertools import permutations
 
 import numpy as np
@@ -59,11 +61,13 @@ import scipy.sparse as sps
 from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
 
+from repsr._solver import _SolverCLI
+
 # corner c of a cell sits at offset ((c >> 0) & 1, (c >> 1) & 1, (c >> 2) & 1)
 _CORNERS = np.array([[(c >> a) & 1 for a in range(3)] for c in range(8)])
 # the 27 offsets {-1, 0, 1}^3
 _OFFSETS = np.stack(np.meshgrid(
-    [-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing='ij'), -1).reshape(-1, 3)
+    [-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing="ij"), -1).reshape(-1, 3)
 # Freudenthal (Kuhn) split of a cube into 6 tetrahedra; conforming on a grid
 _TETS = np.array([
     [0, 1 << a, (1 << a) | (1 << b), 7] for a, b in permutations(range(3), 2)
@@ -80,8 +84,7 @@ def _quadratic(t: np.ndarray) -> np.ndarray:
 
 
 def _hat_quadratic_integrals():
-    """
-    On the unit grid, the integrals of the hat function of node 0 (and of its
+    """On the unit grid, the integrals of the hat function of node 0 (and of its
     derivative) against the quadratic B-spline of cell ``o`` (centred at
     ``o + 1/2``), for the overlapping cells ``o = -2 .. 1``. Exact (3-point
     Gauss quadrature on each unit interval of the hat).
@@ -100,7 +103,8 @@ _HAT_QUADRATIC = _hat_quadratic_integrals()
 def _refined(table: np.ndarray) -> np.ndarray:
     """``table`` (over cells -2 .. 1) for a quadratic B-spline of the coarser
     grid, refined on the fly: node ``m`` and coarse cell ``j`` interact when
-    ``m - 2 j`` is in -2 .. 4."""
+    ``m - 2 j`` is in -2 .. 4.
+    """
     out = np.zeros(7)
     for shift, weight in zip(*_REFINE):
         for cell, value in zip(_HAT_QUADRATIC[0], table):
@@ -148,7 +152,8 @@ def _lookup(sorted_keys: np.ndarray, query: np.ndarray) -> np.ndarray:
 
 def _sort(keys: np.ndarray):
     """Sorting order of ``keys`` and the start of every run of equal keys
-    (faster than ``np.unique`` with inverse)."""
+    (faster than ``np.unique`` with inverse).
+    """
     order = np.argsort(keys)
     keys = keys[order]
     start = np.r_[True, keys[1:] != keys[:-1]][:len(keys)]
@@ -174,8 +179,7 @@ def _merge(keys: np.ndarray, vals: np.ndarray):
 # lowest corner).
 
 def _convolve(keys, vals, m, axis, shifts, weights, size, refine=False):
-    """
-    One axis of a separable convolution of sparse data on the grid ``m^3``:
+    """One axis of a separable convolution of sparse data on the grid ``m^3``:
     the value at a grid point is added, times ``weights[k]``, ``shifts[k]``
     further along ``axis`` (after doubling the coordinate when ``refine``);
     the points outside ``[0, size)`` are dropped.
@@ -194,7 +198,8 @@ def _convolve(keys, vals, m, axis, shifts, weights, size, refine=False):
 
 def _splat(x: np.ndarray, v: np.ndarray, depth: int):
     """Splat the vectors ``v`` at ``x`` with the quadratic B-splines of the
-    cells of a depth, normalised to a unit integral."""
+    cells of a depth, normalised to a unit integral.
+    """
     res = 1 << depth
     g = x * res
     cell = np.clip(np.floor(g).astype(np.int64), 0, res - 1)
@@ -211,8 +216,7 @@ def _splat(x: np.ndarray, v: np.ndarray, depth: int):
 
 def _divergence(keys: np.ndarray, field: np.ndarray, res: int,
                 refine: bool = False):
-    """
-    Project the quadratic B-spline field (coefficients ``field`` on the cells
+    """Project the quadratic B-spline field (coefficients ``field`` on the cells
     ``keys`` of the grid ``res``, or of the grid ``res / 2`` when ``refine``)
     on the gradients of the hat functions of the grid ``res``: returns the
     node keys and ``<grad phi_m, V>``. Separable:
@@ -231,8 +235,7 @@ def _divergence(keys: np.ndarray, field: np.ndarray, res: int,
 
 
 def _restrict(keys: np.ndarray, vals: np.ndarray, res: int):
-    """
-    Restrict values on the hat functions of the grid ``2 res`` to the hats of
+    """Restrict values on the hat functions of the grid ``2 res`` to the hats of
     the grid ``res``: a coarse hat is the sum of the fine hats with weights
     1/2, 1, 1/2 along every axis.
     """
@@ -249,8 +252,7 @@ def _restrict(keys: np.ndarray, vals: np.ndarray, res: int):
 
 
 def _basis(x: np.ndarray, res: int):
-    """
-    Hat functions of a depth that are non-zero at the points ``x``.
+    """Hat functions of a depth that are non-zero at the points ``x``.
 
     Returns the keys (on the node grid ``res + 1``) of the 8 corners of the
     cell containing each point and the values of their hat functions, both
@@ -268,7 +270,8 @@ def _basis(x: np.ndarray, res: int):
 def _dilate(cells: np.ndarray, m: int, shifts) -> np.ndarray:
     """Sorted keys (on the grid ``m``) of the cells ``cells + s`` for every
     ``s`` in ``shifts^3``, e.g. ``range(-1, 2)`` for the cells within one
-    cell (separable: one axis at a time)."""
+    cell (separable: one axis at a time).
+    """
     keys = _unique(_encode(cells, m))
     for axis, stride in enumerate((m * m, m, 1)):
         coord = _decode(keys, m)[:, axis]
@@ -280,7 +283,8 @@ def _dilate(cells: np.ndarray, m: int, shifts) -> np.ndarray:
 
 def _gather(x: np.ndarray, w: np.ndarray, res: int, region=None):
     """Centroids and total weights of the samples per cell of a depth,
-    keeping only the cells of ``region`` (sorted keys) when given."""
+    keeping only the cells of ``region`` (sorted keys) when given.
+    """
     keys = _encode(np.clip(np.floor(x * res).astype(np.int64), 0, res - 1),
                    res)
     if region is not None:
@@ -319,8 +323,7 @@ def _evaluate(depths: list, x: np.ndarray) -> np.ndarray:
 
 
 def _stiffness(nodes: np.ndarray, offset: np.ndarray, res: int) -> np.ndarray:
-    """
-    Entries ``<grad phi_n, grad phi_{n + offset}>`` of the trilinear stiffness
+    """Entries ``<grad phi_n, grad phi_{n + offset}>`` of the trilinear stiffness
     matrix on the grid of spacing ``h = 1 / res``: tensor products of the 1D
     mass and stiffness matrices, whose diagonal is halved on the domain
     boundary (Neumann condition).
@@ -335,10 +338,9 @@ def _stiffness(nodes: np.ndarray, offset: np.ndarray, res: int) -> np.ndarray:
 
 def _solve_depth(
     dep: _Depth, coarser, points: np.ndarray, weights: np.ndarray,
-    divergence: tuple, cg_tol: float, cg_iters: int
+    divergence: tuple, cg_tol: float, cg_iters: int,
 ) -> _Depth:
-    """
-    Solve for the coefficients of ``dep``, with the screening ``points``
+    """Solve for the coefficients of ``dep``, with the screening ``points``
     (cell centroids) and ``weights`` of the depth, given ``coarser``: the
     indicator function of the coarser depths, as a trilinear function of
     the previous depth (``None`` for depth 0). Returns the indicator
@@ -409,8 +411,7 @@ def _solve_depth(
 
 def _marching_tetrahedra(cell_keys: np.ndarray, res: int, nodal, function,
                          iso: float):
-    """
-    Iso-surface in the given cells of a depth of a function given by its
+    """Iso-surface in the given cells of a depth of a function given by its
     values at the nodes (``nodal``: node keys -> values) and at any point
     (``function``: positions -> values).
     """
@@ -460,7 +461,7 @@ def _marching_tetrahedra(cell_keys: np.ndarray, res: int, nodal, function,
 
     tri = vertices[triangles]
     normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    flip = np.einsum('ij,ij->i', normal, np.concatenate(outward)) < 0
+    flip = np.einsum("ij,ij->i", normal, np.concatenate(outward)) < 0
     triangles[flip] = triangles[flip][:, ::-1]
     return vertices, triangles
 
@@ -475,10 +476,9 @@ def poisson_reconstruction(
     scale: float = 1.1,
     k_area: int = 16,
     cg_tol: float = 1e-3,
-    cg_iters: int = 100
+    cg_iters: int = 100,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Screened Poisson surface reconstruction of an oriented point cloud.
+    """Screened Poisson surface reconstruction of an oriented point cloud.
 
     Parameters
     ----------
@@ -513,8 +513,8 @@ def poisson_reconstruction(
         Vertices ``(v, 3)``, triangles ``(f, 3)`` with outward orientation,
         and the number of input samples within two finest cells of every
         vertex (to trim low density regions, as Open3D's densities).
-    """
 
+    """
     points = np.asarray(points, dtype=np.float64)
     normals = np.asarray(normals, dtype=np.float64)
 
@@ -667,3 +667,25 @@ def poisson_reconstruction(
         workers=-1).astype(np.float64)
 
     return vertices * size + origin, triangles, densities
+
+
+class PSR(_SolverCLI):
+    """Screened Poisson surface reconstruction of an oriented point cloud."""
+
+    function = staticmethod(poisson_reconstruction)
+
+    @classmethod
+    def main(cls, args: argparse.Namespace) -> int:
+        """Reconstruct the oriented input points, save and plot the mesh."""
+        points = cls.load(args)
+        if not points.has_normals():
+            sys.exit(f"repsr: error: {args.input} has no normals (psr needs "
+                     "oriented points; ipsr and fused do not)")
+        vertices, triangles, _ = cls.function(
+            np.asarray(points.points), np.asarray(points.normals),
+            **cls.keywords(args),
+        )
+        meshes = [cls.mesh(vertices, triangles)]
+        cls.save(args, points, meshes)
+        cls.plot(args, points, meshes)
+        return 0

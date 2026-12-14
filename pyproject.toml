@@ -21,7 +21,7 @@ dependencies = [
 Homepage = "https://github.com/AminDarabi/re_ipsr"
 
 [project.scripts]
-repsr = "repsr.__main__:cli"
+repsr = "repsr.__main__:RePSR.start"
 
 [tool.setuptools]
 packages = ["repsr"]
