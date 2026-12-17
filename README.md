@@ -1,14 +1,14 @@
 ![Alt text](https://github.com/AminDarabi/re_ipsr/blob/main/Sample.png)
 
-# Iterative Poisson Surface Reconstruction
-
-This program is a python re-implementation of iterative Poisson Surface Reconstruction(iPSR) on unoriented point clouds. It iteratively estimates point normals and reconstructs the surface using the Poisson reconstruction algorithm. The program can visualize the reconstruction process and save intermediate results.
-
 # What does this repository provide?
-This repository provides an easy-to-use simple hackable [pure] python re-implementation (if you have python and pip, you are ready to go) for,
-- Poisson surface reconstruction (PSR) with the same discretization as the official C++ code, but with NumPy and SciPy only, to be checked against the official implementation;
-- Iterative Poisson surface reconstruction (iPSR) for unoriented point clouds
-- An slightly improved fuesed version of iPSR
+**This repository contains a simple, hackable Python re-implementation of Poisson surface reconstruction (PSR), of iterative PSR (iPSR), and a modified version of iPSR (`fused`).**
+
+Three reconstructions, each in one file you can read and change:
+- **PSR** (`repsr psr`, `repsr/psr.py`): screened Poisson surface reconstruction of points with normals. NumPy and SciPy only, with the same discretization as the official C++ code.
+- **iPSR** (`repsr ipsr`, `repsr/ipsr.py`): iterative PSR for points without normals. It runs the PSR above in a loop and estimates the normals on the way.
+- **Fused iPSR** (`repsr fused`, `repsr/fused.py`): a modified iPSR, with the loop inside the solver. Same quality, about 3 times faster in our tests. See [What is `fused`?](#what-is-fused)
+
+There is nothing to compile: if you have Python and pip, you are ready to go.
 
 
 One extension is also implemented in this program:
@@ -77,6 +77,25 @@ which are the defaults of the function the command runs.
 - `-s, --save-iters`: Save intermediate iteration meshes and normals
 - `-w, --weighted`: Use weighted normal updating
 
+#### Choosing `k`
+The best `-k` depends on the noise. In our tests, on 15 clean and 5 noisy scans:
+- **Clean points**: a smaller `k` keeps more detail. `fused` gains about 0.5 points of IoU with `-k 5`, and loses about 1 with `-k 20`.
+- **Noisy points**: a larger `k` with the weighted update (`-k 20 -w`) orients the normals slightly better and converges sooner. More than 30 iterations did not help.
+
+The default of 10 is a compromise between the two.
+
+#### Noisy points
+For noisy points, we recommend:
+```bash
+repsr fused noisy_scan.ply -k 20 -w -fpw 2 --init visibility --start-depth 10
+```
+What each part does, on our 5 noisy scans:
+- `-fpw 2`: a smoother final mesh, about 2 points of IoU more. This is the one that matters most.
+- `-k 20 -w`: converges sooner, in about half the time.
+- `--init visibility --start-depth 10`: starts from better normals and skips the coarse stages, which can close gaps of the shape where there are few points. About 0.3 points of IoU more, in about the same time. With another `--depth`, give the same value to `--start-depth`.
+
+Keep the defaults for clean points: `-k 20` and `-fpw 2` lose detail there.
+
 ### Options of `fused`
 - `--start-depth`: Depth of the first stage (default: two depths above the finest one)
 - `--coarse-iters`: Maximum number of iterations of the stages before the finest one (default: 5)
@@ -100,32 +119,56 @@ from repsr import poisson_reconstruction
 vertices, triangles, densities = poisson_reconstruction(points, normals, depth=8, point_weight=10)
 ```
 
-### Fused iPSR (`repsr fused`)
-The original iPSR runs screened PSR as a black box: every iteration rebuilds
-the octree, the density estimate and the linear systems, although only the
-normals change. `repsr/fused.py` runs the iPSR loop inside the NumPy solver:
-- everything that depends only on the point positions (samples, density,
-  octree, stiffness and screening matrices, interpolation between depths,
-  KD-trees, and the matrices giving the right-hand side from the normals) is
-  built once; an iteration applies these matrices to the normals, re-solves
-  with conjugate gradients started from the previous solution, extracts the
-  surface and updates the normals;
-- the iterations go coarse to fine: they start a few depths above the
-  finest one on the samples gathered per cell of that depth, and every
-  finer stage inherits the normals of the coarser one;
-- as in iPSR, the indicator function vanishes on the domain boundary
-  (Dirichlet), which fixes the global sign of the normals and makes the
-  iterations converge from random normals (with a Neumann boundary, as in
-  `repsr ipsr` or Open3D, the result may come out inside out, and some runs
-  do not converge);
-- the normal update and stopping rule are those of iPSR (k nearest samples
-  of every face, area-weighted; average of the 0.1% largest normal changes
-  below 0.175).
+## What is `fused`?
+iPSR repeats two steps: reconstruct the surface from the current normals with
+PSR, then update the normals from that surface. The original runs PSR as a
+black box, so every iteration rebuilds the octree, the density estimate and
+the linear systems, although only the normals change.
+
+`fused` is the same loop with three changes:
+1. **Build once.** Everything that depends only on the point positions is
+   built one time: samples, density, octree, the matrices of the linear
+   systems, and the matrices that give the right-hand side from the normals.
+   An iteration applies these matrices to the normals, solves starting from
+   the previous solution, extracts the surface and updates the normals.
+2. **Coarse to fine.** The iterations start two octree depths above the
+   finest one, on the samples gathered per cell of that depth. Every finer
+   stage starts from the normals of the coarser one.
+3. **Zero on the boundary.** As in the original iPSR, the indicator function
+   is zero on the boundary of the domain (Dirichlet). This fixes which side
+   is outside, so the loop converges from random normals. `repsr ipsr` uses
+   the Neumann boundary of `repsr/psr.py`: it needs the visibility based
+   initial normals, and flips the result when it comes out inside out.
+
+The normal update and the stopping rule are those of iPSR: every face adds
+its area-weighted normal to its k nearest samples, and the loop stops when
+the average of the 0.1% largest normal changes is below 0.175.
 
 ```python
 import open3d as o3d, repsr
 meshes, normals = repsr.fused_iterative_reconstruction(o3d.io.read_point_cloud("bunny.ply"))
 ```
+
+### How it compares
+Both commands with their default options, on 20 scans of the reconstruction
+benchmark of Berger et al. (5 shapes; sparse, dense, noisy and multi-view
+stereo style scans; 1,200 to 29,000 points), on a laptop; `fused` is the
+mean of 5 seeds:
+
+| Mean over the 20 scans | `repsr ipsr` | `repsr fused` |
+|---|---|---|
+| Volume overlap with the true shape (IoU) | 81.7% | 81.8% |
+| Normals on the correct side | 98.1% | 98.3% |
+| Time | 30 s | 10 s |
+| Peak memory | 369 MB | 486 MB |
+
+So `fused` gives the same result as iPSR, faster and with more memory. It
+does not fix what iPSR cannot do:
+- thin parts with few samples are reconstructed badly by both;
+- on noisy points, both need a lower screening weight for the final mesh
+  (`-fpw 2`: about 2 points of IoU more on the noisy scans);
+- its meshes have cracks between the leaves of different octree depths; use
+  `--watertight` for a closed mesh.
 
 ## Output
 The program generates in the output directory:

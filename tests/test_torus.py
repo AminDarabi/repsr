@@ -169,6 +169,38 @@ class TorusTest(unittest.TestCase):
         self.assertEqual(normals[-1].shape, (8, 3))
 
 
+class NormalUpdateTest(unittest.TestCase):
+    """The normals of the samples whose votes cancel out."""
+
+    def test_fused_keeps_the_normals_inside_a_closed_piece(self):
+        from scipy.spatial import KDTree
+
+        from repsr import fused
+        # a small closed sphere around the first sample (k = 1: the only one
+        # it votes for), an open triangle at the second one and nothing at
+        # the third one
+        sphere = o3d.geometry.TriangleMesh.create_sphere(0.01)
+        vertices = np.asarray(sphere.vertices) + [0.1, 0.2, 0.3]
+        triangle = np.array([[2.0, 0, 0], [2.1, 0, 0], [2.0, 0.1, 0]])
+        triangles = np.concatenate([
+            np.asarray(sphere.triangles), [np.arange(3) + len(vertices)]])
+        vertices = np.concatenate([vertices, triangle])
+        tree = KDTree([[0.1, 0.2, 0.3], [2.0, 0, 0], [9.0, 0, 0]])
+        normals = np.eye(3)[[0, 1, 0]]
+        new = fused._update_normals(
+            normals, vertices, triangles, tree, 1, False)
+        np.testing.assert_allclose(new, [[1, 0, 0], [0, 0, 1], [1, 0, 0]])
+
+    def test_black_box_does_not_depend_on_the_unit(self):
+        # a power of two: the same rounding
+        points = torus(1000)[0]
+        (_, normals), (_, small) = (repsr.iterative_poisson_reconstruction(
+            cloud(points * unit), max_iter=2, depth=6, init_method='random',
+            seed=0) for unit in (1.0, 2.0 ** -20))
+        self.assertGreater(np.abs(normals[1] - normals[0]).max(), 0.1)
+        np.testing.assert_allclose(small[1], normals[1], atol=1e-6)
+
+
 class RightHandSideTest(unittest.TestCase):
     """The matrices giving the right-hand side of the fused solver."""
 

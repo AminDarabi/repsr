@@ -148,8 +148,16 @@ def iterative_poisson_reconstruction(
             else:
                 new_normals[neighbor] += normal
 
-        new_normal_norms = np.linalg.norm(new_normals, axis=1)
-        unchanged = np.isclose(new_normal_norms, 0)
+        # a sample keeps its normal when it gets no vote, or votes which cancel
+        # out: the normals of a small closed piece of surface around a noisy
+        # sample sum to zero, and what is left is rounding. Relative to the
+        # size of the votes, as that depends on the unit of the points
+        votes = np.linalg.norm(surfaces_normals, axis=1)[:, None]
+        votes = votes / (distances + 1e-6) if weighted else \
+            np.broadcast_to(votes, distances.shape)
+        total = np.bincount(
+            neighbors.ravel(), votes.ravel(), len(positions))
+        unchanged = np.linalg.norm(new_normals, axis=1) <= 1e-9 * total
         new_normals[unchanged] = current[unchanged]
 
         new_normals = new_normals / np.linalg.norm(

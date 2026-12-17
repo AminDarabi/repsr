@@ -598,7 +598,8 @@ class _Problem:
 
 def _update_normals(normals, vertices, triangles, tree, k, weighted):
     """iPSR normal update: every face adds its area-weighted normal (divided
-    by the distance when ``weighted``) to its ``k`` nearest samples."""
+    by the distance when ``weighted``) to its ``k`` nearest samples. A sample
+    keeps its normal when it gets no vote, or votes which cancel out."""
     tri = vertices[triangles]
     face_normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     k = min(k, tree.n)
@@ -609,8 +610,14 @@ def _update_normals(normals, vertices, triangles, tree, k, weighted):
     new = np.stack([np.bincount(
         neighbors.ravel(), (scale * face_normals[:, None, i]).ravel(),
         len(normals)) for i in range(3)], 1)
-    length = np.linalg.norm(new, axis=1)
-    new[length == 0] = normals[length == 0]
+    # the normals of a small closed piece of surface around a noisy sample sum
+    # to zero: what is left is rounding, not a direction
+    total = np.bincount(
+        neighbors.ravel(),
+        (scale * np.linalg.norm(face_normals, axis=1)[:, None]).ravel(),
+        len(normals))
+    unchanged = np.linalg.norm(new, axis=1) <= 1e-9 * total
+    new[unchanged] = normals[unchanged]
     return new / np.linalg.norm(new, axis=1, keepdims=True)
 
 
