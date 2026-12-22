@@ -247,7 +247,8 @@ class IPSR(_SolverCLI):
         parser.add_argument(
             "--seed",
             type=int, default=cls.default("seed"),
-            help="Seed of the initial normals (default: not reproducible)",
+            help="Seed of the random and heuristic initial normals "
+            "(default: not reproducible)",
         )
 
     @classmethod

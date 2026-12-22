@@ -627,7 +627,7 @@ def fused_iterative_reconstruction(
     depth: int = 10,
     k_neighbors: int = 10,
     threshold: float = 0.175,
-    init_method: str = 'random',
+    init_method: str = 'visibility',
     weighted: bool = False,
     point_weight: float = 10.0,
     final_point_weight: float | None = None,
@@ -662,7 +662,9 @@ def fused_iterative_reconstruction(
         is below it, by default 0.175 (as iPSR; a smaller one costs more
         iterations for the same result, and is never reached on noisy points)
     init_method : str, optional
-        Initial normals of the first stage, by default "random"
+        Initial normals of the first stage, by default "visibility" (the
+        one of iPSR: as good as random ones on clean points, better on noisy
+        ones, and the same at every run)
         [random, estimate, heuristic, visibility]
     weighted : bool, optional
         Divide the face normals by their distance to the samples
@@ -688,7 +690,8 @@ def fused_iterative_reconstruction(
         Ratio between the reconstruction cube and the bounding box of the
         points, by default 1.1
     seed : int, optional
-        Seed of the initial normals, by default None (not reproducible)
+        Seed of the random and heuristic initial normals, by default None
+        (not reproducible)
     watertight : bool, optional
         Reconstruct the last mesh with Open3D (the official PoissonRecon)
         from the input points and the final normals, by default False: the

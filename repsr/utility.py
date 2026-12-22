@@ -54,7 +54,8 @@ def initial_normal(
           bounding box (locally consistent, not an orientation)
         - visibility: as iPSR, the average direction towards the viewpoints
           (out of 26 around the points) which see the point, by hidden point
-          removal [Katz et al. 2007]
+          removal [Katz et al. 2007]; a point seen from none takes the normal
+          of the nearest point which is seen
     seed : int | np.random.Generator, optional
         Seed of the random and heuristic methods, by default None (not
         reproducible)
@@ -101,8 +102,11 @@ def _visibility_normal(
     corners, the face centers and the edge midpoints of the concentric cube
     with edge length three. The normal of a point is the average direction
     towards the viewpoints from which it is visible (hidden point removal
-    with the given radius of the spherical projection), ``[1, 0, 0]`` if it
-    is visible from none.
+    with the given radius of the spherical projection). A point which is
+    visible from none takes the normal of the nearest point which is visible
+    (``[1, 0, 0]`` if no point is): on noisy points most of them are hidden
+    behind others, and one direction for all of them points inward on one
+    side of the shape.
     """
     low, high = positions.min(0), positions.max(0)
     unit = (positions - (low + high) / 2) / max((high - low).max(), 1e-12)
@@ -116,8 +120,15 @@ def _visibility_normal(
         rays = view - unit[visible]
         normals[visible] += rays / np.linalg.norm(rays, axis=1)[:, None]
 
-    length = np.linalg.norm(normals, axis=1)
-    normals[length < 1e-9] = [1.0, 0.0, 0.0]
+    hidden = np.linalg.norm(normals, axis=1) < 1e-9
+    if hidden.all():
+        normals[:] = [1.0, 0.0, 0.0]
+    elif hidden.any():
+        seen = np.flatnonzero(~hidden)
+        nearest = sp.spatial.KDTree(unit[seen]).query(
+            unit[hidden], workers=-1,
+        )[1]
+        normals[hidden] = normals[seen[nearest]]
 
     return normals / np.linalg.norm(normals, axis=1)[:, None]
 

@@ -81,20 +81,30 @@ class TorusTest(unittest.TestCase):
             signed_volume(vertices, triangles) / VOLUME, 1.0, delta=0.01)
 
     def test_fused(self):
+        meshes, normals = repsr.fused_iterative_reconstruction(
+            cloud(self.points))
+        self.check(meshes, normals)
+        self.assertLess(len(meshes), 25)
+
+    def test_fused_from_random_normals(self):
+        # the outside is fixed by the boundary: no need of good first normals
         for seed in (0, 1):
             with self.subTest(seed=seed):
                 meshes, normals = repsr.fused_iterative_reconstruction(
-                    cloud(self.points), seed=seed)
+                    cloud(self.points), init_method='random', seed=seed)
                 self.check(meshes, normals)
                 self.assertLess(len(meshes), 25)
 
     def test_fused_is_reproducible(self):
-        first = repsr.fused_iterative_reconstruction(
-            cloud(self.points), seed=3)[1]
-        second = repsr.fused_iterative_reconstruction(
-            cloud(self.points), seed=3)[1]
-        self.assertEqual(len(first), len(second))
-        np.testing.assert_allclose(first[-1], second[-1])
+        # the default initial normals do not depend on a seed
+        for options in ({}, {'init_method': 'random', 'seed': 3}):
+            with self.subTest(options=options):
+                first = repsr.fused_iterative_reconstruction(
+                    cloud(self.points), **options)[1]
+                second = repsr.fused_iterative_reconstruction(
+                    cloud(self.points), **options)[1]
+                self.assertEqual(len(first), len(second))
+                np.testing.assert_allclose(first[-1], second[-1])
 
     def test_fused_watertight(self):
         meshes, normals = repsr.fused_iterative_reconstruction(
@@ -274,6 +284,19 @@ class InitialNormalTest(unittest.TestCase):
     def test_visibility_is_outward(self):
         normals = repsr.initial_normal(cloud(self.points), 'visibility')
         self.assertGreater(outward(normals, self.truth), 0.99)
+
+    def test_visibility_of_hidden_points(self):
+        # a noisy sphere: about half of the points are hidden behind others,
+        # and take the normal of the nearest point which is seen (one
+        # direction for all of them points inward on one side)
+        rng = np.random.default_rng(0)
+        truth = rng.normal(size=(8000, 3))
+        truth /= np.linalg.norm(truth, axis=1, keepdims=True)
+        points = truth * (1 + 0.05 * rng.normal(size=(8000, 1)))
+        normals = repsr.initial_normal(cloud(points), 'visibility')
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0)
+        for side in (truth[:, 0] < 0, truth[:, 0] > 0):
+            self.assertGreater(outward(normals[side], truth[side]), 0.99)
 
     def test_unknown_method(self):
         with self.assertRaises(ValueError):

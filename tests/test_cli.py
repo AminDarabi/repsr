@@ -35,7 +35,8 @@ DEFAULTS = {
     "psr": (PSR, {**COMMON, "depth": 8, "point_weight": 2.0, "scale": 1.1}),
     "ipsr": (IPSR, {**COMMON, **ITERATIONS, "init_method": "visibility"}),
     "fused": (Fused, {
-        **COMMON, **ITERATIONS, "init_method": "random", "start_depth": None,
+        **COMMON, **ITERATIONS, "init_method": "visibility",
+        "start_depth": None,
         "coarse_iters": 5, "watertight": False}),
 }
 
@@ -82,7 +83,8 @@ class ParserTest(unittest.TestCase):
 
     def test_help_shows_the_defaults(self):
         text = parser_of(Fused).format_help()
-        for hint in ("(default: 0.175)", "(default: random)", "(default: 10)",
+        for hint in ("(default: 0.175)", "(default: visibility)",
+                     "(default: 10)",
                      "(default: 10.0)", "(default: 1.1)", "(default: out/)"):
             self.assertIn(hint, " ".join(text.split()))
         self.assertIn("(default: visibility)",
@@ -90,13 +92,13 @@ class ParserTest(unittest.TestCase):
 
     def test_options(self):
         args = parser_of(Fused).parse_args([
-            "cloud.ply", "-o", "results", "--init", "visibility", "--seed",
+            "cloud.ply", "-o", "results", "--init", "random", "--seed",
             "3", "-i", "5", "-k", "20", "--threshold", "0.05", "--depth", "8",
             "-pw", "2", "-fpw", "0.5", "--scale", "1.2", "-w", "-s",
             "-p", "4",
             "--start-depth", "6", "--coarse-iters", "2", "--watertight"])
         self.assertEqual(Fused.keywords(args), {
-            "init_method": "visibility", "seed": 3, "max_iter": 5,
+            "init_method": "random", "seed": 3, "max_iter": 5,
             "k_neighbors": 20, "threshold": 0.05, "depth": 8,
             "point_weight": 2.0, "final_point_weight": 0.5, "scale": 1.2,
             "weighted": True, "start_depth": 6, "coarse_iters": 2,

@@ -64,12 +64,12 @@ which are the defaults of the function the command runs.
 - `-p, --plot`: Number of iterations to plot (default: 0)
 
 ### Options of `ipsr` and `fused`
-- `--init`: Method to estimate initial normals (default: `random` for `fused`, `visibility` for `ipsr`, which often does not converge from random normals)
+- `--init`: Method to estimate initial normals (default: `visibility`; `ipsr` often does not converge from random normals, `fused` does but orients fewer normals correctly on noisy points)
   - `random`: uniform on the sphere
   - `estimate`: unoriented normals of the local planes (the normals of the input file, if any, are ignored)
   - `heuristic`: towards the nearest of a few random points of the bounding box (locally consistent, not an orientation)
-  - `visibility`: the one of iPSR, the average direction towards the viewpoints (out of 26 around the points) which see the point, by hidden point removal
-- `--seed`: Seed of the initial normals (default: not reproducible)
+  - `visibility`: the one of iPSR, the average direction towards the viewpoints (out of 26 around the points) which see the point, by hidden point removal; a point seen from none takes the normal of the nearest point which is seen
+- `--seed`: Seed of the `random` and `heuristic` initial normals (default: not reproducible). The `visibility` and `estimate` ones do not depend on it
 - `-i, --max-iter`: Maximum number of iterations (default: 30; for `fused`, of the finest stage)
 - `-k, --k-neighbors`: Number of neighbors to consider (default: 10)
 - `--threshold`: Convergence threshold on the mean of the 0.1% largest normal changes (default: 0.175, as iPSR)
@@ -87,12 +87,11 @@ The default of 10 is a compromise between the two.
 #### Noisy points
 For noisy points, we recommend:
 ```bash
-repsr fused noisy_scan.ply -k 20 -w -fpw 2 --init visibility --start-depth 10
+repsr fused noisy_scan.ply -k 20 -w -fpw 2
 ```
 What each part does, on our 5 noisy scans:
 - `-fpw 2`: a smoother final mesh, about 2 points of IoU more. This is the one that matters most.
 - `-k 20 -w`: converges sooner, in about half the time.
-- `--init visibility --start-depth 10`: starts from better normals and skips the coarse stages, which can close gaps of the shape where there are few points. About 0.3 points of IoU more, in about the same time. With another `--depth`, give the same value to `--start-depth`.
 
 Keep the defaults for clean points: `-k 20` and `-fpw 2` lose detail there.
 
@@ -136,9 +135,14 @@ the linear systems, although only the normals change.
    stage starts from the normals of the coarser one.
 3. **Zero on the boundary.** As in the original iPSR, the indicator function
    is zero on the boundary of the domain (Dirichlet). This fixes which side
-   is outside, so the loop converges from random normals. `repsr ipsr` uses
-   the Neumann boundary of `repsr/psr.py`: it needs the visibility based
-   initial normals, and flips the result when it comes out inside out.
+   is outside, so the loop also converges from random normals
+   (`--init random`). `repsr ipsr` uses the Neumann boundary of
+   `repsr/psr.py`: it needs the visibility based initial normals, and flips
+   the result when it comes out inside out.
+
+Both start from the visibility based normals of iPSR by default. `fused`
+does not need them on clean points, but they orient more normals correctly
+on noisy ones, and give the same result at every run.
 
 The normal update and the stopping rule are those of iPSR: every face adds
 its area-weighted normal to its k nearest samples, and the loop stops when
@@ -152,15 +156,14 @@ meshes, normals = repsr.fused_iterative_reconstruction(o3d.io.read_point_cloud("
 ### How it compares
 Both commands with their default options, on 20 scans of the reconstruction
 benchmark of Berger et al. (5 shapes; sparse, dense, noisy and multi-view
-stereo style scans; 1,200 to 29,000 points), on a laptop; `fused` is the
-mean of 5 seeds:
+stereo style scans; 1,200 to 29,000 points), on a laptop:
 
 | Mean over the 20 scans | `repsr ipsr` | `repsr fused` |
 |---|---|---|
 | Volume overlap with the true shape (IoU) | 81.7% | 81.8% |
-| Normals on the correct side | 98.1% | 98.3% |
-| Time | 30 s | 10 s |
-| Peak memory | 369 MB | 486 MB |
+| Normals on the correct side | 98.3% | 98.3% |
+| Time | 39 s | 11 s |
+| Peak memory | 367 MB | 485 MB |
 
 So `fused` gives the same result as iPSR, faster and with more memory. It
 does not fix what iPSR cannot do:
@@ -169,6 +172,50 @@ does not fix what iPSR cannot do:
   (`-fpw 2`: about 2 points of IoU more on the noisy scans);
 - its meshes have cracks between the leaves of different octree depths; use
   `--watertight` for a closed mesh.
+
+### On larger and noisier clouds
+The same comparison on the test set of PCPNet (Guerrero et al.): 19 shapes
+of 100,000 points, clean and with three levels of noise, and 16 of them with
+two uneven sampling densities. There are no true surfaces there, so the
+score is the share of normals on the correct side. `ipsr` was run on the
+clean and the medium noise clouds only:
+
+| Normals on the correct side | Clouds | `repsr ipsr` | `repsr fused` |
+|---|---|---|---|
+| Clean | 19 | 98.8% | 98.8% |
+| Low noise | 19 | not run | 98.9% |
+| Uneven density, gradient | 16 | not run | 98.9% |
+| Uneven density, stripes | 16 | not run | 98.6% |
+| Medium noise | 19 | 94.2% | 94.4% |
+| High noise | 19 | not run | 79.4% |
+
+| Mean per cloud | `repsr ipsr` | `repsr fused` |
+|---|---|---|
+| Time, clean | 116 s | 49 s |
+| Time, medium noise | 685 s | 215 s |
+| Peak memory, clean | 2.2 GB | 3.3 GB |
+| Peak memory, medium noise | 3.8 GB | 5.2 GB |
+
+- **Clean points, low noise and uneven density** are handled well. One shape
+  (`column_head`) stays near 80% in every condition, with both commands;
+  without it, `fused` is at 99.9% or more. That shape is made of overlapping
+  parts: about a fifth of its points are on an inner surface buried under
+  the ornaments, and their true normals point into the solid, which no
+  reconstruction with one inside and one outside can reproduce.
+- **Medium noise**: `fused` and `ipsr` give the same result, `fused` in a
+  third of the time: they are within 0.5 points on 18 of the 19 clouds, and
+  `fused` is ahead on the other. 14 clouds reach 98% with `fused` and 13
+  with `ipsr`, and neither command converges within its 30 iterations.
+- **High noise** is out of reach: no cloud reaches 98%, and nothing
+  converges.
+- **The initial normals matter on noisy points.** From random normals
+  (`--init random`, mean of 3 seeds), `fused` gives the same result on the
+  clean, low noise and uneven density clouds, but 91.3% on medium noise and
+  67.8% on high noise, where the result of a single cloud changes by 12
+  points between seeds on average.
+- `-k 20 -w` (see [Noisy points](#noisy-points)) was tested from random
+  normals only: about 1 point more normals on the correct side on medium and
+  high noise. It does not recover the clouds that fail.
 
 ## Output
 The program generates in the output directory:
