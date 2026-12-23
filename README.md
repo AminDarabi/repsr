@@ -6,7 +6,7 @@
 Three reconstructions, each in one file you can read and change:
 - **PSR** (`repsr psr`, `repsr/psr.py`): screened Poisson surface reconstruction of points with normals. NumPy and SciPy only, with the same discretization as the official C++ code.
 - **iPSR** (`repsr ipsr`, `repsr/ipsr.py`): iterative PSR for points without normals. It runs the PSR above in a loop and estimates the normals on the way.
-- **Fused iPSR** (`repsr fused`, `repsr/fused.py`): a modified iPSR, with the loop inside the solver. Same quality, about 3 times faster in our tests. See [What is `fused`?](#what-is-fused)
+- **Fused iPSR** (`repsr fused`, `repsr/fused.py`): a modified iPSR, with the loop inside the solver. Same quality, about 2 times faster in our tests. See [What is `fused`?](#what-is-fused)
 
 There is nothing to compile: if you have Python and pip, you are ready to go.
 
@@ -162,8 +162,8 @@ stereo style scans; 1,200 to 29,000 points), on a laptop:
 |---|---|---|
 | Volume overlap with the true shape (IoU) | 81.7% | 81.8% |
 | Normals on the correct side | 98.3% | 98.3% |
-| Time | 39 s | 11 s |
-| Peak memory | 367 MB | 485 MB |
+| Time | 19 s | 8 s |
+| Peak memory | 340 MB | 485 MB |
 
 So `fused` gives the same result as iPSR, faster and with more memory. It
 does not fix what iPSR cannot do:
@@ -196,16 +196,20 @@ clean and the medium noise clouds only:
 | Peak memory, clean | 2.2 GB | 3.3 GB |
 | Peak memory, medium noise | 3.8 GB | 5.2 GB |
 
+The times and memory of this table were measured before a speed-up of both
+commands (December 2026). Both commands are faster now, `ipsr` the most, so
+the gap in time is smaller than shown here.
+
 - **Clean points, low noise and uneven density** are handled well. One shape
   (`column_head`) stays near 80% in every condition, with both commands;
   without it, `fused` is at 99.9% or more. That shape is made of overlapping
   parts: about a fifth of its points are on an inner surface buried under
   the ornaments, and their true normals point into the solid, which no
   reconstruction with one inside and one outside can reproduce.
-- **Medium noise**: `fused` and `ipsr` give the same result, `fused` in a
-  third of the time: they are within 0.5 points on 18 of the 19 clouds, and
-  `fused` is ahead on the other. 14 clouds reach 98% with `fused` and 13
-  with `ipsr`, and neither command converges within its 30 iterations.
+- **Medium noise**: `fused` and `ipsr` give the same result. They are within
+  0.5 points on 18 of the 19 clouds, and `fused` is ahead on the other. 14
+  clouds reach 98% with `fused` and 13 with `ipsr`, and neither command
+  converges within its 30 iterations.
 - **High noise** is out of reach: no cloud reaches 98%, and nothing
   converges.
 - **The initial normals matter on noisy points.** From random normals

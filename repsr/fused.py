@@ -593,7 +593,8 @@ class _Problem:
         """Open3D mesh in the input coordinates."""
         return o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(vertices * self.size + self.origin),
-            o3d.utility.Vector3iVector(triangles))
+            # Open3D stores int32; int64 is over 100 times slower to convert
+            o3d.utility.Vector3iVector(triangles.astype(np.int32)))
 
 
 def _update_normals(normals, vertices, triangles, tree, k, weighted):
@@ -607,9 +608,10 @@ def _update_normals(normals, vertices, triangles, tree, k, weighted):
     distances, neighbors = distances.reshape(len(tri), k), \
         neighbors.reshape(len(tri), k)
     scale = 1.0 / (distances + 1e-6) if weighted else np.ones_like(distances)
+    # as floats: bincount returns integers when there is no face
     new = np.stack([np.bincount(
         neighbors.ravel(), (scale * face_normals[:, None, i]).ravel(),
-        len(normals)) for i in range(3)], 1)
+        len(normals)) for i in range(3)], 1).astype(np.float64)
     # the normals of a small closed piece of surface around a noisy sample sum
     # to zero: what is left is rounding, not a direction
     total = np.bincount(

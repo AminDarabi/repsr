@@ -117,7 +117,8 @@ def iterative_poisson_reconstruction(
         )
         return o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(vertices),
-            o3d.utility.Vector3iVector(triangles),
+            # Open3D stores int32; int64 is over 100 times slower to convert
+            o3d.utility.Vector3iVector(triangles.astype(np.int32)),
         )
 
     meshes = []
@@ -133,30 +134,34 @@ def iterative_poisson_reconstruction(
 
         surfaces_normals = calculate_surfaces_normals(mesh)
         distances, neighbors = kd_tree.query(
-            calculate_triangle_centroids(mesh), k,
+            calculate_triangle_centroids(mesh), k, workers=-1,
         )
 
         if k == 1:
             neighbors = neighbors[:, None]
             distances = distances[:, None]
 
-        new_normals = np.zeros((len(positions), 3))
-        for distance, neighbor, normal in zip(
-            distances, neighbors, surfaces_normals, strict=True):
-            if weighted:
-                new_normals[neighbor] += normal / (distance + 1e-6)[:, None]
-            else:
-                new_normals[neighbor] += normal
+        # every face votes for its nearest samples with its normal, divided by
+        # the distance when weighted
+        divisor = distances + 1e-6 if weighted else np.ones_like(distances)
+        # filled, not stacked: bincount returns integers when there is no face
+        new_normals = np.empty((len(positions), 3))
+        for i in range(3):
+            new_normals[:, i] = np.bincount(
+                neighbors.ravel(),
+                (surfaces_normals[:, None, i] / divisor).ravel(),
+                len(positions),
+            )
 
         # a sample keeps its normal when it gets no vote, or votes which cancel
         # out: the normals of a small closed piece of surface around a noisy
         # sample sum to zero, and what is left is rounding. Relative to the
         # size of the votes, as that depends on the unit of the points
-        votes = np.linalg.norm(surfaces_normals, axis=1)[:, None]
-        votes = votes / (distances + 1e-6) if weighted else \
-            np.broadcast_to(votes, distances.shape)
+        votes = np.linalg.norm(surfaces_normals, axis=1)[:, None] / divisor
         total = np.bincount(
             neighbors.ravel(), votes.ravel(), len(positions))
+        # large (k numbers per face): not kept during the next reconstruction
+        del distances, neighbors, divisor, votes
         unchanged = np.linalg.norm(new_normals, axis=1) <= 1e-9 * total
         new_normals[unchanged] = current[unchanged]
 

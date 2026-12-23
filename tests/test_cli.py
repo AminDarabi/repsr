@@ -211,6 +211,24 @@ class MainTest(unittest.TestCase):
         self.assertGreater(len(o3d.io.read_triangle_mesh(
             os.path.join(out, "mesh.ply")).triangles), 0)
 
+    def test_saved_files_are_exact(self):
+        # coordinates like the ones of a map: the 6 digits of an ASCII file
+        # would flatten the torus
+        cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(
+            torus(1500)[0] + [5e5, 4.5e6, 100]))
+        path = os.path.join(self.folder.name, "far.ply")
+        o3d.io.write_point_cloud(path, cloud)
+        _, out = self.run_main("fused", "far", path, "--depth", "6", "-i", "2")
+        with contextlib.redirect_stderr(io.StringIO()):   # progress bar
+            meshes, normals = Fused.function(cloud, depth=6, max_iter=2)
+        mesh = o3d.io.read_triangle_mesh(os.path.join(out, "mesh.ply"))
+        np.testing.assert_array_equal(mesh.triangles, meshes[-1].triangles)
+        np.testing.assert_allclose(
+            mesh.vertices, meshes[-1].vertices, rtol=1e-12)
+        saved = o3d.io.read_point_cloud(os.path.join(out, "normals.ply"))
+        np.testing.assert_array_equal(saved.points, cloud.points)
+        np.testing.assert_allclose(saved.normals, normals[-1], atol=1e-9)
+
     def test_psr_needs_normals(self):
         with self.assertRaises(SystemExit) as stop:
             self.run_main("psr", "psr_unoriented", self.unoriented)

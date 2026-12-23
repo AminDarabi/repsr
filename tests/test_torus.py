@@ -8,6 +8,7 @@ Run with ``python -m unittest discover -s tests`` (or with pytest).
 """
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import open3d as o3d
@@ -180,7 +181,23 @@ class TorusTest(unittest.TestCase):
 
 
 class NormalUpdateTest(unittest.TestCase):
-    """The normals of the samples whose votes cancel out."""
+    """The normals of the samples without votes, or whose votes cancel out."""
+
+    def test_a_mesh_without_faces_keeps_the_normals(self):
+        from scipy.spatial import KDTree
+
+        from repsr import fused
+        points, truth = torus(50)
+        empty = np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+        new = fused._update_normals(truth, *empty, KDTree(points), 10, False)
+        np.testing.assert_allclose(new, truth)
+        # the black box: a solver which finds no surface
+        with mock.patch('repsr.ipsr.poisson_reconstruction',
+                        return_value=(*empty, None)):
+            meshes, normals = repsr.iterative_poisson_reconstruction(
+                cloud(points))
+        self.assertEqual(len(meshes[-1].triangles), 0)
+        np.testing.assert_allclose(normals[-1], normals[0])
 
     def test_fused_keeps_the_normals_inside_a_closed_piece(self):
         from scipy.spatial import KDTree

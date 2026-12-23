@@ -94,7 +94,8 @@ class _SolverCLI(CLI):
         """Return the Open3D mesh of the vertices and triangles."""
         return o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(vertices),
-            o3d.utility.Vector3iVector(triangles),
+            # Open3D stores int32; int64 is over 100 times slower to convert
+            o3d.utility.Vector3iVector(triangles.astype(np.int32)),
         )
 
     @classmethod
@@ -115,16 +116,17 @@ class _SolverCLI(CLI):
         cloud = o3d.geometry.PointCloud(points.points)
 
         def write(suffix: str, index: int) -> None:
+            # binary: ASCII files only keep 6 significant digits
             o3d.io.write_triangle_mesh(
                 os.path.join(args.output, f"mesh{suffix}.ply"),
-                meshes[index], write_ascii=True, write_vertex_normals=False,
+                meshes[index], write_ascii=False, write_vertex_normals=False,
                 write_vertex_colors=False, write_triangle_uvs=False,
             )
             if normals is not None:
                 cloud.normals = o3d.utility.Vector3dVector(normals[index])
                 o3d.io.write_point_cloud(
                     os.path.join(args.output, f"normals{suffix}.ply"),
-                    cloud, write_ascii=True,
+                    cloud, write_ascii=False,
                 )
 
         write("", -1)
