@@ -180,6 +180,58 @@ class TorusTest(unittest.TestCase):
         self.assertEqual(normals[-1].shape, (8, 3))
 
 
+class SurfaceTest(unittest.TestCase):
+    """The surfaces have no cracks between octree leaves of several depths."""
+
+    def check_closed(self, vertices, triangles):
+        """Every edge is in two faces, once in each direction."""
+        self.assertGreater(len(triangles), 0)
+        triangles = np.asarray(triangles, dtype=np.int64)
+        ends = np.concatenate([triangles[:, [i, i - 1]] for i in range(3)])
+        edges = np.sort(ends @ [len(vertices), 1])
+        self.assertTrue(np.all(np.diff(edges) > 0))
+        np.testing.assert_array_equal(
+            edges, np.sort(ends @ [1, len(vertices)]))
+
+    def test_random_octrees(self):
+        # neighbours of any depths, and any signs at the corners
+        from repsr import psr
+        for seed in range(10):
+            with self.subTest(seed=seed):
+                rng = np.random.default_rng(seed)
+                value = rng.normal(size=(17, 17, 17))
+                for side in (0, -1):   # outside on the border of the domain
+                    value[side] = value[:, side] = value[:, :, side] = -1
+                leaves, values, cells = {}, {}, np.arange(8)
+                for d in range(1, 5):
+                    split = rng.random(len(cells)) < (0.5 if d < 4 else 0)
+                    leaves[d] = np.sort(cells[~split])
+                    corners = psr._decode(leaves[d], 1 << d)[:, None] + \
+                        psr._CORNERS
+                    values[d] = value[tuple(
+                        np.moveaxis(corners << (4 - d), -1, 0))]
+                    children = psr._decode(cells[split], 1 << d)[:, None] * 2 \
+                        + psr._CORNERS
+                    cells = psr._encode(children, 2 << d).ravel()
+                self.check_closed(*psr._surface(leaves, values))
+
+    def test_uneven_sampling(self):
+        # a dense part: leaves of several depths
+        dense, normals = torus(8000, seed=1)
+        part = dense[:, 0] > 0.7
+        points, truth = (np.concatenate(pair) for pair in zip(
+            torus(1500), (dense[part], normals[part]), strict=True))
+        vertices, triangles, _ = repsr.poisson_reconstruction(points, truth)
+        self.check_closed(vertices, triangles)
+        self.assertAlmostEqual(
+            signed_volume(vertices, triangles) / VOLUME, 1.0, delta=0.01)
+        for function in (repsr.iterative_poisson_reconstruction,
+                         repsr.fused_iterative_reconstruction):
+            with self.subTest(function=function.__name__):
+                for mesh in function(cloud(points), max_iter=2)[0]:
+                    self.check_closed(mesh.vertices, mesh.triangles)
+
+
 class NormalUpdateTest(unittest.TestCase):
     """The normals of the samples without votes, or whose votes cancel out."""
 

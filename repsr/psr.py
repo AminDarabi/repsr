@@ -28,8 +28,9 @@ discretisation it follows (first-order elements, Neumann boundary):
   fine; each depth solves (with conjugate gradients) for the correction left
   over by the coarser depths.
 * The iso-value is the weighted average of ``chi`` at the samples, and the
-  surface is extracted on the leaves of the octree (as in PoissonRecon,
-  surfaces far from the samples are extracted too).
+  surface is extracted on the leaves of the octree, without cracks between
+  leaves of different depths (as in PoissonRecon, surfaces far from the
+  samples are extracted too).
 
 The SciPy KD-tree gives the sampling density (the area ``Area/N`` covered by
 each sample, from its nearest neighbours), from which the splatting depths
@@ -40,9 +41,8 @@ of each depth; the B-spline operations are separable, one axis at a time.
 Known differences from the C++ code: the density comes from k-NN instead of
 a splatted kernel density, linear systems are solved by conjugate gradients
 instead of Gauss-Seidel, the active nodes are those within two cells of the
-samples, and the surface is extracted with marching tetrahedra (vertices
-refined by one regula falsi step) instead of marching cubes: about 3x more
-triangles, and possibly small cracks between leaves of different depths.
+samples, and the polygons of the surface in every leaf are filled with
+triangles around their centre: about 2x more triangles.
 
 Example:
 -------
@@ -54,10 +54,10 @@ Example:
 
 import argparse
 import sys
-from itertools import permutations
 
 import numpy as np
 import scipy.sparse as sps
+from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
 
@@ -68,10 +68,6 @@ _CORNERS = np.array([[(c >> a) & 1 for a in range(3)] for c in range(8)])
 # the 27 offsets {-1, 0, 1}^3
 _OFFSETS = np.stack(np.meshgrid(
     [-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing="ij"), -1).reshape(-1, 3)
-# Freudenthal (Kuhn) split of a cube into 6 tetrahedra; conforming on a grid
-_TETS = np.array([
-    [0, 1 << a, (1 << a) | (1 << b), 7] for a, b in permutations(range(3), 2)
-])
 # refinement of a quadratic B-spline: cell j -> cells 2j + shift
 _REFINE = np.array([-1, 0, 1, 2]), np.array([1.0, 3.0, 3.0, 1.0]) / 4
 
@@ -110,25 +106,6 @@ def _refined(table: np.ndarray) -> np.ndarray:
         for cell, value in zip(_HAT_QUADRATIC[0], table):
             out[shift - cell + 2] += weight * value
     return out
-
-
-def _tet_table() -> np.ndarray:
-    """Marching tetrahedra table: code -> 2 triangles x 3 edges x 2 ends."""
-    table = -np.ones((16, 2, 3, 2), dtype=np.int64)
-    for code in range(16):
-        ins = [i for i in range(4) if (code >> i) & 1]
-        out = [i for i in range(4) if not (code >> i) & 1]
-        if len(ins) in (1, 3):
-            a = ins[0] if len(ins) == 1 else out[0]
-            table[code, 0] = [[a, o] for o in range(4) if o != a]
-        elif len(ins) == 2:
-            (a, b), (c, d) = ins, out
-            table[code, 0] = [[a, c], [a, d], [b, d]]
-            table[code, 1] = [[a, c], [b, d], [b, c]]
-    return table
-
-
-_TET_TABLE = _tet_table()
 
 
 def _encode(ijk: np.ndarray, m: int) -> np.ndarray:
@@ -409,61 +386,183 @@ def _solve_depth(
     return total
 
 
-def _marching_tetrahedra(cell_keys: np.ndarray, res: int, nodal, function,
-                         iso: float):
-    """Iso-surface in the given cells of a depth of a function given by its
-    values at the nodes (``nodal``: node keys -> values) and at any point
-    (``function``: positions -> values).
+def _surface(leaves: dict, values: dict):
+    """Zero set of a function given at the corners of the leaves of an octree,
+    without cracks between leaves of different depths (as PoissonRecon; Kazhdan
+    et al., "Unconstrained Isosurface Extraction on Arbitrary Octrees", 2007).
+
+    ``leaves[d]``: the sorted keys of the leaves of depth ``d``; ``values[d]``:
+    the function at their 8 corners (positive inside, one value per corner
+    whatever the leaf). Returns the vertices, in the unit cube, and triangles.
+
+    * A vertex on every edge with a change of sign. Where leaves of several
+      depths meet, the edges are the ones of the finest.
+    * Segments on every face between two leaves (the one of the finer leaf):
+      going round its border, from each vertex where it enters the inside to
+      the next one, where it leaves it. Both leaves get the same segments,
+      whatever their depths: there are no cracks.
+    * The segments of a leaf form closed loops, filled by :func:`_fill`.
     """
-    corners = _encode(_decode(cell_keys, res), res + 1)[:, None] + \
-        _encode(_CORNERS, res + 1)
-    val = nodal(corners) - iso
-    crossing = (val > 0).any(1) & (val <= 0).any(1)
-    corners, val = corners[crossing], val[crossing]
-    inside = val[:, _TETS] > 0
-    cell, tet = np.nonzero(inside.any(2) & ~inside.all(2))
-    tets, inside = _TETS[tet], inside[cell, tet]
-    code = (inside * (1 << np.arange(4))).sum(1)
+    finest = max(leaves)
+    res = 1 << finest
+    first_leaf = dict(zip(leaves, np.cumsum(
+        [0] + [len(keys) for keys in leaves.values()])))
 
-    # The edges of the tetrahedra go from a corner to a corner above it:
-    # an edge is its lower node and the bits of the corner offset.
-    edges, values, outward = [], [], []
-    for slot in range(2):
-        e = _TET_TABLE[code, slot]
-        has = e[:, 0, 0] >= 0
-        t, ins, c = tets[has], inside[has], cell[has, None]
-        u = np.take_along_axis(t, e[has][..., 0], axis=1)
-        w = np.take_along_axis(t, e[has][..., 1], axis=1)
-        low, high = np.minimum(u, w), np.maximum(u, w)
-        edges.append(corners[c, low] * 8 + (low ^ high))
-        values.append(np.stack([val[c, low], val[c, high]], -1))
-        p = _CORNERS[t]
-        c_in = (p * ins[..., None]).sum(1) / ins.sum(1, keepdims=True)
-        c_out = (p * ~ins[..., None]).sum(1) / (~ins).sum(1, keepdims=True)
-        outward.append(c_out - c_in)
-    edges = np.concatenate(edges).ravel()
-    order, start = _sort(edges)
-    first = order[start]
-    triangles = np.empty(len(edges), dtype=np.int64)
-    triangles[order] = np.cumsum(np.r_[True, np.diff(edges[order]) != 0]) - 1
-    edges, triangles = edges[first], triangles.reshape(-1, 3)
-    va, vb = np.concatenate(values).reshape(-1, 2)[first].T
-    pa = _decode(edges // 8, res + 1) / res
-    step = _CORNERS[edges % 8] / res
+    def find(cells):
+        """The leaves holding cells of the finest grid: their number (-1
+        outside the domain) and size, in cells of the finest grid."""
+        number = np.full(cells.shape[:-1], -1, dtype=np.int64)
+        size = np.zeros(cells.shape[:-1], dtype=np.int64)
+        left = np.nonzero(np.all((cells >= 0) & (cells < res), axis=-1))
+        for d in sorted(leaves, reverse=True):
+            index = _lookup(
+                leaves[d], _encode(cells[left] >> (finest - d), 1 << d))
+            found = tuple(a[index >= 0] for a in left)
+            number[found] = first_leaf[d] + index[index >= 0]
+            size[found] = 1 << (finest - d)
+            left = tuple(a[index < 0] for a in left)
+        return number, size
 
-    # Linear interpolation, then one regula falsi step with the function
-    # itself, which is not linear along the diagonals of the cells.
-    t = va / (va - vb)
-    vt = function(pa + t[:, None] * step) - iso
-    left = np.sign(vt) != np.sign(va)
-    t = np.where(left, t * va / (va - vt), t + (1 - t) * vt / (vt - vb))
-    vertices = pa + np.nan_to_num(t, nan=0.5)[:, None] * step
+    # The leaves with a change of sign, the finest ones first: the keys of
+    # their corners on the finest grid, their size and values.
+    nodes, sizes, corners = [], [], []
+    for d in sorted(leaves, reverse=True):
+        inside = values[d] > 0
+        crossed = inside.any(1) & ~inside.all(1)
+        nodes.append(_encode((_decode(
+            leaves[d][crossed], 1 << d)[:, None] + _CORNERS) << (finest - d),
+            res + 1))
+        sizes.append(np.full(len(nodes[-1]), 1 << (finest - d)))
+        corners.append(values[d][crossed])
+    nodes, sizes, corners = (
+        np.concatenate(a) for a in (nodes, sizes, corners))
 
-    tri = vertices[triangles]
-    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    flip = np.einsum("ij,ij->i", normal, np.concatenate(outward)) < 0
-    triangles[flip] = triangles[flip][:, ::-1]
-    return vertices, triangles
+    vertices, borders, count = [], [], 0
+    for axis in range(3):
+        # The edges with a change of sign: lower end, length, values.
+        low = np.flatnonzero(_CORNERS[:, axis] == 0)
+        high = low + (1 << axis)
+        leaf, edge = np.nonzero(
+            (corners[:, low] > 0) != (corners[:, high] > 0))
+        key, first = np.unique(nodes[leaf, low[edge]], return_index=True)
+        leaf, edge = leaf[first], edge[first]
+        start, length = _decode(key, res + 1), sizes[leaf]
+        va, vb = corners[leaf, low[edge]], corners[leaf, high[edge]]
+
+        # The four leaves around it. An edge longer than one of them is not
+        # an edge of the octree: its parts are.
+        b, c = (axis + 1) % 3, (axis + 2) % 3
+        shift = np.zeros((2, 2, 3), dtype=np.int64)
+        shift[0, :, b] = shift[:, 0, c] = -1
+        cells = start[:, None, None] + shift
+        around, size = find(cells)
+        whole = np.all((size == 0) | (size >= length[:, None, None]), (1, 2))
+        start, length, va, vb, cells, around, size = (
+            a[whole] for a in (start, length, va, vb, cells, around, size))
+        number = count + np.arange(len(start))
+        count += len(start)
+        vertex = start.astype(np.float64)
+        vertex[:, axis] += length * va / (va - vb)
+        vertices.append(vertex / res)
+
+        # The four faces around it. Seen from above, the edge is the bottom,
+        # right, top or left side of the face: its place on the border,
+        # counterclockwise from the lower left corner.
+        for normal, side, begin, sign in (
+                (c, 1, 0, 1), (b, 0, 1, 1), (c, 0, 3, -1), (b, 1, 4, -1)):
+            pair = np.s_[:, side] if normal == c else np.s_[:, :, side]
+            below, above = around[pair].T
+            use = below != above   # else, not a face but the same leaf
+            s = size[pair][use]
+            s = np.where(s.min(1) > 0, s.min(1), s.max(1))
+            face = cells[pair][use, 1] // s[:, None] * s[:, None]
+            borders.append(np.stack([
+                _encode(face, res + 1) * 3 + normal,
+                begin * s + sign * (start[use, axis] - face[:, axis]),
+                (va[use] <= 0) == (sign > 0),
+                number[use], below[use], above[use]]))
+
+    # The segments: from the vertices where the border enters the inside to
+    # the next ones.
+    face, place, enters, vertex, below, above = np.concatenate(borders, 1)
+    order = np.lexsort((place, face))
+    face, enters, vertex, below, above = (
+        a[order] for a in (face, enters, vertex, below, above))
+    first = np.flatnonzero(np.diff(face, prepend=-1))
+    following = np.arange(1, len(face) + 1)
+    following[np.append(first, len(face))[1:] - 1] = first
+    enters = np.flatnonzero(enters)
+    u, v = vertex[enters], vertex[following[enters]]
+
+    # Outward for the leaf below the face, reversed for the one above.
+    leaf = np.concatenate([below[enters], above[enters]])
+    u, v = np.concatenate([u, v]), np.concatenate([v, u])
+    kept = leaf >= 0
+    return _fill(np.concatenate(vertices), u[kept], v[kept], leaf[kept])
+
+
+def _fill(vertices: np.ndarray, u: np.ndarray, v: np.ndarray,
+          leaf: np.ndarray):
+    """Fill the closed loops formed, in every leaf, by the segments from the
+    vertices ``u`` to ``v``: with triangles around the centre of the loop, a
+    new vertex. Returns all the vertices, and the triangles.
+    """
+    # a segment is followed by the one of the leaf which starts at its end
+    n = len(leaf)
+    start = leaf * len(vertices) + u
+    order = np.argsort(start)
+    following = order[np.searchsorted(
+        start, leaf * len(vertices) + v, sorter=order)]
+    loop = connected_components(sps.csr_matrix(
+        (np.ones(n), following, np.arange(n + 1)), shape=(n, n)))[1]
+    length = np.bincount(loop)
+
+    # Two segments go along an edge and back: nothing to fill. Three are not
+    # merged into one triangle: every face votes in the normal update of iPSR,
+    # and with fewer, larger faces it converged later on noisy points.
+    kept = length > 2
+    centre = np.stack([np.bincount(loop, vertices[u, i])
+                       for i in range(3)], 1)[kept] / length[kept, None]
+    number = len(vertices) + np.cumsum(kept) - 1
+    return np.concatenate([vertices, centre]), \
+        np.stack([u, v, number[loop]], 1)[kept[loop]]
+
+
+def _extract(totals: list, regions: dict, base: int, iso: float):
+    """Iso-surface of the indicator function on the leaves of the octree, whose
+    cells of depth ``d`` are ``regions[d]`` (all of them up to ``base``).
+    ``totals[d]`` is the function up to depth ``d``, around its active nodes.
+    """
+    finest = len(totals) - 1
+
+    # The whole function at the nodes of every depth: the finer depths only
+    # change the nodes which they share.
+    nodal = [total.coeffs - iso for total in totals]
+    for d in range(finest, base, -1):
+        ijk = _decode(totals[d].keys, (1 << d) + 1)
+        shared = np.flatnonzero(np.all(ijk % 2 == 0, axis=1))
+        idx = _lookup(totals[d - 1].keys,
+                      _encode(ijk[shared] // 2, (1 << d) // 2 + 1))
+        nodal[d - 1][idx[idx >= 0]] = nodal[d][shared[idx >= 0]]
+
+    leaves, values = {}, {}
+    cells = regions[base]
+    for d in range(base, finest + 1):
+        r = 1 << d
+        if d < finest:   # split where the next depth has cells
+            split = np.isin(cells, _encode(
+                _decode(regions[d + 1], 2 * r) // 2, r))
+            children = _decode(cells[split], r)[:, None] * 2 + _CORNERS
+            children = np.sort(_encode(children, 2 * r), axis=None)
+            cells = cells[~split]
+        # corners 4..7 are above corners 0..3: the next keys
+        idx = _lookup(totals[d].keys, _encode(
+            _decode(cells, r), r + 1)[:, None] + _encode(_CORNERS[:4], r + 1))
+        leaves[d] = cells
+        values[d] = nodal[d][np.concatenate([idx, idx + 1], 1)]
+        if d < finest:
+            cells = children
+    return _surface(leaves, values)
 
 
 def poisson_reconstruction(
@@ -510,7 +609,8 @@ def poisson_reconstruction(
     Returns
     -------
     tuple[np.ndarray, np.ndarray, np.ndarray]
-        Vertices ``(v, 3)``, triangles ``(f, 3)`` with outward orientation,
+        Vertices ``(v, 3)``, triangles ``(f, 3)`` with outward orientation
+        (a closed surface, except where it leaves the reconstruction cube),
         and the number of input samples within two finest cells of every
         vertex (to trim low density regions, as Open3D's densities).
 
@@ -625,43 +725,7 @@ def poisson_reconstruction(
     del splats, divergence, field
     solved = [totals[full_depth]] + depths[full_depth + 1:]
     iso = np.average(_evaluate(solved, samples), weights=count)
-
-    # Extract the surface on the leaves of the octree: on a leaf of depth d,
-    # the indicator function is totals[d] plus the finer depths.
-    verts, tris, offset = [], [], 0
-    leaves = regions[full_depth]
-    for d in range(full_depth, finest + 1):
-        r = 1 << d
-        if d < finest:
-            parents = _encode(_decode(regions[d + 1], 2 * r) // 2, r)
-            split = np.isin(leaves, parents)
-            children = _decode(leaves[split], r)[:, None, :] * 2 + _CORNERS
-            next_leaves = _encode(children, 2 * r).ravel()
-            leaves = leaves[~split]
-        else:
-            next_leaves = None
-
-        def function(x, d=d):
-            return totals[d].evaluate(x) + _evaluate(depths[d + 1:], x)
-
-        def nodal(k, d=d, r=r):
-            # corners 4..7 are above corners 0..3: the next keys of the ring
-            idx = _lookup(totals[d].keys, k[:, :4])
-            values = totals[d].coeffs[np.concatenate([idx, idx + 1], 1)]
-            if d < finest:
-                nodes = _unique(k.ravel())
-                values += _evaluate(depths[d + 1:], _decode(
-                    nodes, r + 1) / r)[_lookup(nodes, k)]
-            return values
-
-        v, t = _marching_tetrahedra(leaves, r, nodal, function, iso)
-        verts.append(v)
-        tris.append(t + offset)
-        offset += len(v)
-        leaves = next_leaves
-
-    vertices = np.concatenate(verts) if verts else np.zeros((0, 3))
-    triangles = np.concatenate(tris) if tris else np.zeros((0, 3), np.int64)
+    vertices, triangles = _extract(totals, regions, full_depth, iso)
     densities = tree.query_ball_point(
         vertices, r=2.0 / (1 << finest), return_length=True,
         workers=-1).astype(np.float64)

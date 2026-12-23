@@ -6,7 +6,7 @@
 Three reconstructions, each in one file you can read and change:
 - **PSR** (`repsr psr`, `repsr/psr.py`): screened Poisson surface reconstruction of points with normals. NumPy and SciPy only, with the same discretization as the official C++ code.
 - **iPSR** (`repsr ipsr`, `repsr/ipsr.py`): iterative PSR for points without normals. It runs the PSR above in a loop and estimates the normals on the way.
-- **Fused iPSR** (`repsr fused`, `repsr/fused.py`): a modified iPSR, with the loop inside the solver. Same quality, about 2 times faster in our tests. See [What is `fused`?](#what-is-fused)
+- **Fused iPSR** (`repsr fused`, `repsr/fused.py`): a modified iPSR, with the loop inside the solver. Same quality, 2 to 3 times faster in our tests. See [What is `fused`?](#what-is-fused)
 
 There is nothing to compile: if you have Python and pip, you are ready to go.
 
@@ -21,6 +21,7 @@ $$f_j$$
 - Iterative normal estimation
 - Multiple initialization methods for normals (including the visibility based one of iPSR)
 - Weighted normal updating
+- Meshes without cracks between octree cells of different sizes
 - Interactive visualization of reconstruction steps
 - Support for saving intermediate results
 
@@ -90,7 +91,7 @@ For noisy points, we recommend:
 repsr fused noisy_scan.ply -k 20 -w -fpw 2
 ```
 What each part does, on our 5 noisy scans:
-- `-fpw 2`: a smoother final mesh, about 2 points of IoU more. This is the one that matters most.
+- `-fpw 2`: a smoother final mesh, about 1.7 points of IoU more. This is the one that matters most.
 - `-k 20 -w`: converges sooner, in about half the time.
 
 Keep the defaults for clean points: `-k 20` and `-fpw 2` lose detail there.
@@ -98,7 +99,7 @@ Keep the defaults for clean points: `-k 20` and `-fpw 2` lose detail there.
 ### Options of `fused`
 - `--start-depth`: Depth of the first stage (default: two depths above the finest one)
 - `--coarse-iters`: Maximum number of iterations of the stages before the finest one (default: 5)
-- `--watertight`: Reconstruct the final mesh with Open3D from the final normals: the meshes of the NumPy solver have cracks between the leaves of different octree depths
+- `--watertight`: Reconstruct the final mesh with Open3D (the official PoissonRecon) from the final normals. Without it, the meshes of `fused` are closed too
 
 ### Example
 To reconstruct a point cloud with visualization and intermediate results:
@@ -111,8 +112,8 @@ repsr fused bunny.ply -i 20 -k 15 -p 5 -o results/ -s -w
 NumPy and SciPy only, following the discretisation of the official code
 (adaptive octree with density-dependent depth, quadratic B-spline normal field,
 hierarchical trilinear basis with depth-weighted screening, cascadic conjugate
-gradient solve, SciPy KD-tree for the sample density, marching tetrahedra), to
-be checked against the official implementation:
+gradient solve, SciPy KD-tree for the sample density, surface extraction
+without cracks), to be checked against the official implementation:
 ```python
 from repsr import poisson_reconstruction
 vertices, triangles, densities = poisson_reconstruction(points, normals, depth=8, point_weight=10)
@@ -160,18 +161,16 @@ stereo style scans; 1,200 to 29,000 points), on a laptop:
 
 | Mean over the 20 scans | `repsr ipsr` | `repsr fused` |
 |---|---|---|
-| Volume overlap with the true shape (IoU) | 81.7% | 81.8% |
+| Volume overlap with the true shape (IoU) | 82.4% | 82.4% |
 | Normals on the correct side | 98.3% | 98.3% |
-| Time | 19 s | 8 s |
-| Peak memory | 340 MB | 485 MB |
+| Time | 14 s | 5 s |
+| Peak memory | 319 MB | 436 MB |
 
 So `fused` gives the same result as iPSR, faster and with more memory. It
 does not fix what iPSR cannot do:
 - thin parts with few samples are reconstructed badly by both;
 - on noisy points, both need a lower screening weight for the final mesh
-  (`-fpw 2`: about 2 points of IoU more on the noisy scans);
-- its meshes have cracks between the leaves of different octree depths; use
-  `--watertight` for a closed mesh.
+  (`-fpw 2`: about 1.7 points of IoU more on the noisy scans).
 
 ### On larger and noisier clouds
 The same comparison on the test set of PCPNet (Guerrero et al.): 19 shapes
@@ -196,9 +195,10 @@ clean and the medium noise clouds only:
 | Peak memory, clean | 2.2 GB | 3.3 GB |
 | Peak memory, medium noise | 3.8 GB | 5.2 GB |
 
-The times and memory of this table were measured before a speed-up of both
-commands (December 2026). Both commands are faster now, `ipsr` the most, so
-the gap in time is smaller than shown here.
+Both tables of this section were measured before two changes of December 2026:
+the surface extraction without cracks, and a speed-up of both commands. Both
+commands are faster now and use less memory. On the 9 clouds we measured
+again, the normals were the same or slightly better.
 
 - **Clean points, low noise and uneven density** are handled well. One shape
   (`column_head`) stays near 80% in every condition, with both commands;

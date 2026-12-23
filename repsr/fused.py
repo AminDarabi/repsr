@@ -538,46 +538,9 @@ class _Problem:
         base = min(self.full_depth, depth)
         solved = [self.levels[base].total] + \
             [lv.dep for lv in self.levels[base + 1:depth + 1]]
-        iso = np.average(P._evaluate(solved, positions), weights=count)
-
-        # extraction on the leaves of the octree up to ``depth``
-        verts, tris, offset = [], [], 0
-        leaves = np.arange((1 << base) ** 3, dtype=np.int64)
-        for d in range(base, depth + 1):
-            r = 1 << d
-            if d < depth:
-                parents = P._encode(
-                    P._decode(self.regions[d + 1], 2 * r) // 2, r)
-                split = np.isin(leaves, parents)
-                children = P._decode(leaves[split], r)[:, None, :] * 2 + \
-                    P._CORNERS
-                next_leaves = P._encode(children, 2 * r).ravel()
-                leaves = leaves[~split]
-            else:
-                next_leaves = None
-            finer = [lv.dep for lv in self.levels[d + 1:depth + 1]]
-            total = self.levels[d].total
-
-            def function(x, total=total, finer=finer):
-                return total.evaluate(x) + P._evaluate(finer, x)
-
-            def nodal(k, total=total, finer=finer, r=r):
-                # corners 4..7 are above corners 0..3: next keys of the ring
-                idx = P._lookup(total.keys, k[:, :4])
-                values = total.coeffs[np.concatenate([idx, idx + 1], 1)]
-                if finer:
-                    nodes = P._unique(k.ravel())
-                    values += P._evaluate(finer, P._decode(
-                        nodes, r + 1) / r)[P._lookup(nodes, k)]
-                return values
-
-            v, t = P._marching_tetrahedra(leaves, r, nodal, function, iso)
-            verts.append(v)
-            tris.append(t + offset)
-            offset += len(v)
-            leaves = next_leaves
-        self.iso = iso
-        return np.concatenate(verts), np.concatenate(tris)
+        self.iso = np.average(P._evaluate(solved, positions), weights=count)
+        return P._extract([lv.total for lv in self.levels[:depth + 1]],
+                          self.regions, base, self.iso)
 
     def inside_out(self, depth: int) -> bool:
         """Whether the indicator function of the last reconstruction is
@@ -696,9 +659,8 @@ def fused_iterative_reconstruction(
         (not reproducible)
     watertight : bool, optional
         Reconstruct the last mesh with Open3D (the official PoissonRecon)
-        from the input points and the final normals, by default False: the
-        meshes of the NumPy solver have cracks between the leaves of
-        different octree depths, and do not share vertices across depths
+        from the input points and the final normals, by default False (the
+        meshes of the NumPy solver are closed too)
     full_depth, samples_per_node, k_area, cg_tol, cg_iters : optional
         Parameters of :func:`repsr.psr.poisson_reconstruction`
 
@@ -800,7 +762,7 @@ class Fused(IPSR):
         parser.add_argument(
             "--watertight",
             action="store_true", default=cls.default("watertight"),
-            help="Reconstruct the final mesh with Open3D from the final "
-            "normals (closed; the NumPy meshes have cracks between octree "
-            "depths)",
+            help="Reconstruct the final mesh with Open3D (the official "
+            "PoissonRecon) from the final normals (the meshes of the NumPy "
+            "solver are closed too)",
         )
