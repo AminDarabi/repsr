@@ -9,6 +9,10 @@ Functions:
 seed=None) -> np.ndarray:
     Estimates initial normals for an unoriented point cloud using various \
 methods.
+- find_outliers(positions: np.ndarray) -> np.ndarray:
+    Points which are not on the surface.
+- estimate_noise(positions: np.ndarray, closed: bool = True) -> float:
+    Standard deviation of the noise of the points.
 - calculate_triangle_centroids(mesh: o3d.geometry.TriangleMesh) -> np.ndarray:
     Calculates the centroid of each triangle in the mesh.
 - calculate_surfaces_normals(mesh: o3d.geometry.TriangleMesh) -> np.ndarray:
@@ -35,6 +39,7 @@ def initial_normal(
         points: o3d.geometry.PointCloud,
         method: str = "random",
         seed: int | np.random.Generator | None = None,
+        most: int | None = None,
 ):
     """Initial normal estimation for unoriented point cloud.
 
@@ -59,6 +64,10 @@ def initial_normal(
     seed : int | np.random.Generator, optional
         Seed of the random and heuristic methods, by default None (not
         reproducible)
+    most : int, optional
+        Compute the visibility normals of at most this number of points
+        (a random part, always the same); the others take the normal of the
+        nearest one. By default None, all the points
 
     Returns
     -------
@@ -74,12 +83,14 @@ def initial_normal(
         return normals / np.linalg.norm(normals, axis=1)[:, None]
     if method == "estimate":
         # a cloud without normals: Open3D aligns the estimated normals with
-        # the existing ones, which would leak the orientation of the input
-        cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
+        # the existing ones, which would leak the orientation of the input.
+        # Centered: its covariances are inaccurate far from the origin
+        cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(
+            positions - positions.mean(0)))
         cloud.estimate_normals()
         return -np.asarray(cloud.normals)
     if method == "visibility":
-        return _visibility_normal(positions)
+        return _visibility_normal(positions, most=most)
     if method != "heuristic":
         raise ValueError(f"Unknown initialization method: {method}")
 
@@ -95,6 +106,7 @@ def initial_normal(
 def _visibility_normal(
         positions: np.ndarray,
         radius: float = 100.0,
+        most: int | None = None,
 ):
     """Visibility based initial normals of iPSR.
 
@@ -106,8 +118,14 @@ def _visibility_normal(
     visible from none takes the normal of the nearest point which is visible
     (``[1, 0, 0]`` if no point is): on noisy points most of them are hidden
     behind others, and one direction for all of them points inward on one
-    side of the shape.
+    side of the shape. ``most``: see :func:`initial_normal`.
     """
+    if most is not None and len(positions) > most:
+        some = np.random.default_rng(0).permutation(len(positions))[:most]
+        nearest = sp.spatial.KDTree(positions[some]).query(
+            positions, workers=-1,
+        )[1]
+        return _visibility_normal(positions[some], radius)[nearest]
     low, high = positions.min(0), positions.max(0)
     unit = (positions - (low + high) / 2) / max((high - low).max(), 1e-12)
     cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(unit))
@@ -116,7 +134,10 @@ def _visibility_normal(
         if not any(view):
             continue
         view = np.array(view)
-        visible = np.asarray(cloud.hidden_point_removal(view, radius)[1])
+        try:
+            visible = np.asarray(cloud.hidden_point_removal(view, radius)[1])
+        except RuntimeError:   # no convex hull: a few points, or a plane
+            visible = np.arange(len(unit))
         rays = view - unit[visible]
         normals[visible] += rays / np.linalg.norm(rays, axis=1)[:, None]
 
@@ -131,6 +152,236 @@ def _visibility_normal(
         normals[hidden] = normals[seen[nearest]]
 
     return normals / np.linalg.norm(normals, axis=1)[:, None]
+
+
+def find_outliers(positions: np.ndarray, neighbors: int = 32) -> np.ndarray:
+    """Points which are not on the surface.
+
+    The candidates are the points which are far from their neighbors, compared
+    with the other points. They can also be on a part of the surface which is
+    sampled less densely. So a candidate is an outlier when it is alone, far
+    from all its neighbors, or when the candidates around it fill a volume, by
+    two measures. The number of neighbors within a distance r grows as r^D, and
+    the mean of log(r_8 / r_j) over the 7 nearest ones is 1 / D on average
+    (Levina and Bickel): 1 / 2 on a surface and 1 / 3 in a volume. And the
+    neighbors in a volume are not close to a plane or to a line: neither the
+    nearest ones, as they are on a curved part of the surface, nor all of them,
+    as they are on a noisy part.
+
+    Parameters
+    ----------
+    positions : np.ndarray
+        ``(n, 3)`` points
+    neighbors : int, optional
+        Number of neighbors whose shape is measured, by default 32. The
+        measures are averages over 4 times as many candidates
+
+    Returns
+    -------
+    np.ndarray
+        ``(n,)`` booleans
+
+    """
+    found = np.zeros(len(positions), dtype=bool)
+    if len(positions) <= neighbors:
+        return found
+    tree = sp.spatial.KDTree(positions)
+    distances = tree.query(positions, 9, workers=-1)[0]
+    spacing = distances[:, -1]
+    if not spacing.any():   # copies of a few points
+        return found
+    found = spacing > 3 * np.median(spacing[spacing > 0])
+    if not found.any():
+        return found
+    # 1 / D; the distance to a copy is 0
+    growth = -np.log(np.maximum(
+        distances[found, 1:-1] / spacing[found, None], 0.01)).mean(1)
+
+    points = positions[found]
+    around = positions[tree.query(points, neighbors + 1, workers=-1)[1]]
+    others = around[:, 1:]
+    center = others.mean(1, keepdims=True)
+    alone = np.sum((points - center[:, 0]) ** 2, 1) > \
+        5 * np.mean(np.sum((others - center) ** 2, 2), 1)
+
+    def thickness(around):
+        # of the neighbors, against their (smaller) width
+        around = around - around.mean(1, keepdims=True)
+        spread = np.linalg.eigvalsh(around.transpose(0, 2, 1) @ around)
+        return np.divide(
+            spread[:, 0], spread[:, 1], out=np.zeros(len(spread)),
+            where=spread[:, 1] > 0)
+
+    nearby = sp.spatial.KDTree(points).query(
+        points, np.arange(min(4 * neighbors + 1, len(points))) + 1,
+        workers=-1)[1]
+    found[found] = alone | (
+        (growth[nearby].mean(1) < 0.4) &
+        (thickness(around[:, :9])[nearby].mean(1) > 0.28) &
+        (thickness(around)[nearby].mean(1) > 0.45))
+    return found
+
+
+def estimate_noise(
+        positions: np.ndarray,
+        closed: bool = True,
+        neighbors: int = 20,
+        samples: int = 3000,
+) -> float:
+    """Standard deviation of the noise of the points.
+
+    Around a point of a surface, the number of neighbors within a radius r
+    grows as r^2; inside a layer of noise, as r^3. For Gaussian noise of
+    standard deviation s on a plane, the heights of two points differ by
+    N(0, 2 s^2), so the number of neighbors is proportional to the mean of
+    max(r^2 - z^2, 0) for z ~ N(0, 2 s^2): within r there are between 4 (no
+    noise) and 8 times as many as within r / 2, and the ratio gives s / r.
+    The curvature of the surface matters little in a small ball. On a closed
+    surface, only the neighbors whose visibility normal agrees with that of
+    the point count: the two sides of a thin wall are not one layer of noise.
+
+    The shape of the neighborhoods tells two other cases. Points close to the
+    plane of their nearest neighbors have no noise, whatever their pattern
+    (the lines of a scan change the numbers above). And when the heights over
+    the plane of more neighbors are in two groups, the two sides of a thin
+    wall, the noise is small compared with the distance of the groups, or 0
+    when one side alone shows none.
+
+    Parameters
+    ----------
+    positions : np.ndarray
+        ``(n, 3)`` points
+    closed : bool, optional
+        Whether the surface is closed, by default True. The visibility
+        normals of an open one, which is seen from both sides, say little:
+        all the neighbors count
+    neighbors : int, optional
+        Number of neighbors in the smallest ball, by default 20
+    samples : int, optional
+        Number of points around which neighbors are counted, by default 3000
+
+    Returns
+    -------
+    float
+        Standard deviation of the noise, in the unit of the points; 0 when
+        the points look like a surface in the smallest ball: there is no
+        noise, or less than about 0.6 times the distance between the points
+
+    """
+    positions = np.asarray(positions, dtype=np.float64)
+    # without copies, in the same order
+    positions = positions[np.sort(
+        np.unique(positions, axis=0, return_index=True)[1])]
+    if len(positions) <= neighbors:
+        return 0.0
+    order = np.random.default_rng(0).permutation(len(positions))
+    if _neighborhoods(positions[order], 9)[0] < 0.35:
+        return 0.0
+    tree = sp.spatial.KDTree(positions)
+    probe = order[:samples]
+    distances = tree.query(positions[probe], neighbors + 1)[0]
+    # 0.32 for random points on a surface, 0.45 in a volume, 0.71 on a grid;
+    # in between when they keep a distance: a cloud which was thinned
+    even = 0.5 < np.median(distances[:, 1] / distances[:, 8]) < 0.69
+    most = np.inf
+    for part in (1, 2, 4, 8):   # neighbors farther and farther away
+        flat, wall = _neighborhoods(positions[order[::part]], 32, even)
+        if flat < 0.35:
+            break
+        if wall > 0:
+            most = wall / 4
+            break
+
+    start = distances[:, -1]
+    # not the radius of a few sparse points
+    start = min(start.mean(), 1.5 * np.median(start))
+    size = np.linalg.norm(np.ptp(positions, axis=0))
+    a = np.geomspace(0.1, 100, 1000)
+
+    def mean(a: np.ndarray) -> np.ndarray:
+        """Number of neighbors within r = a sqrt(2) s, up to a factor."""
+        return (a * a - 1) * sp.special.erf(a / np.sqrt(2)) + \
+            a * np.sqrt(2 / np.pi) * np.exp(-a * a / 2)
+
+    def count(r: float, normals: np.ndarray | None) -> tuple[float, float]:
+        """Mean numbers of neighbors within r and r / 2, on the same side if
+        there are normals.
+        """
+        some = probe[:max(int(2e6 / tree.query_ball_point(
+            positions[probe[:100]], r, return_length=True).mean()), 100)]
+        found = tree.query_ball_point(positions[some], r)
+        i = np.repeat(some, [len(j) for j in found])
+        j = np.concatenate(found).astype(np.int64)
+        apart = np.sum((positions[i] - positions[j]) ** 2, 1)
+        counted = apart > 0   # not the point itself
+        if normals is not None:
+            counted &= np.einsum("ij,ij->i", normals[i], normals[j]) > 0
+        near = apart <= r * r / 4
+        return counted.sum() / len(some), (counted & near).sum() / len(some)
+
+    def estimate(normals: np.ndarray | None = None) -> float:
+        r = start
+        far, near = count(r, normals)
+        while far < neighbors and 0 < r < size:
+            r *= 1.2
+            far, near = count(r, normals)
+        # counting the point itself: the points of a regular scan keep a
+        # distance, which makes the ratio of a few neighbors too large
+        if far < neighbors or (far + 1) / (near + 1) < 4.7:
+            return 0.0
+        while far > 6.2 * near:   # too small a ball to tell
+            r *= np.sqrt(2)
+            far, near = count(r, normals)
+        return r / np.sqrt(2) / np.interp(
+            -far / near, -mean(a) / mean(a / 2), a)
+
+    noise = estimate()
+    if closed and noise > 0:
+        seen = estimate(_visibility_normal(positions))
+        if seen > 0:
+            noise = seen
+        elif noise > most:   # the distance of the two sides, not noise
+            noise = 0.0
+    return float(min(noise, most))
+
+
+def _neighborhoods(
+        positions: np.ndarray,
+        neighbors: int,
+        even: bool = False,
+        samples: int = 3000,
+) -> tuple[float, float]:
+    """Thickness of the neighborhoods of the points against their width (0 for
+    a plane, more than 0.5 inside a layer of noise), and the distance between
+    the two sides when they are those of a thin wall, or 0.
+
+    For two sides at a distance D with noise s, the heights over the plane
+    have the moments m2 = D^2 / 4 + s^2 and 3 m2^2 - m4 = D^4 / 8, which is 0
+    for one layer of Gaussian noise. Points which are spaced evenly (``even``)
+    also fill a layer of noise evenly, which is closer to two sides. For these,
+    there must be fewer points halfway between the sides than on them.
+    """
+    near = sp.spatial.KDTree(positions).query(
+        positions[:samples], min(neighbors, len(positions)))[1]
+    around = positions[near]
+    around = around - around.mean(1, keepdims=True)
+    spread, axes = np.linalg.eigh(around.transpose(0, 2, 1) @ around)
+    flat = np.median(np.sqrt(np.maximum(spread[:, 0], 0) / np.maximum(
+        spread[:, 1:].mean(1), 1e-300)))
+    heights = np.einsum("ijk,ik->ij", around, axes[:, :, 0])
+    squares = heights ** 2
+    square, m4 = np.mean(squares.mean(1) ** 2), np.mean(squares ** 2)
+    if m4 >= 2.5 * square:
+        return float(flat), 0.0
+    if even:
+        # from the point itself, against the distance of two sides
+        apart = np.abs(heights[:, 1:] - heights[:, :1]) / np.maximum(
+            2 * np.sqrt(squares.mean(1, keepdims=True)), 1e-300)
+        near, _, half, _, far = np.histogram(
+            apart, (0, 0.2, 0.35, 0.65, 0.8, 1.2))[0]
+        if half / 0.15 >= near / 0.2 + far / 0.4:
+            return float(flat), 0.0
+    return float(flat), float(2 * ((3 * square - m4) / 2) ** 0.25)
 
 
 def calculate_triangle_centroids(
@@ -182,6 +433,52 @@ def calculate_surfaces_normals(
         vertices[triangles[:, 1]] - vertices[triangles[:, 0]],
         vertices[triangles[:, 2]] - vertices[triangles[:, 0]],
     )
+
+
+def normals_point_inward(
+    points: np.ndarray,
+    normals: np.ndarray,
+    k: int = 16,
+) -> bool:
+    """Whether the normals of the points of a closed surface point inward.
+
+    The sum of ``area * normal . (point - centre)`` is three times the signed
+    volume of a closed surface, whatever the centre, and negative when the
+    normals point inward. On an open surface it depends on the centre: the
+    answer is only yes when it is negative for every centre in the bounding
+    box, so never for a terrain.
+
+    Parameters
+    ----------
+    points : np.ndarray
+        ``(n, 3)`` point positions
+    normals : np.ndarray
+        ``(n, 3)`` normals (need not be unit length; the ones which are not
+        finite are left out)
+    k : int, optional
+        Neighbours used for the area of each point, by default 16
+
+    Returns
+    -------
+    bool
+        True when most of the surface has inward normals
+
+    """
+    points, normals = np.asarray(points), np.asarray(normals)
+    length = np.linalg.norm(normals, axis=1)
+    finite = np.isfinite(length) & (length > 0)
+    points, normals = points[finite], normals[finite] / length[finite, None]
+    if len(points) == 0:
+        return False
+    low, high = points.min(0), points.max(0)
+    tree = sp.spatial.KDTree(points)
+    k = min(k + 1, len(points))
+    area = tree.query(points, [k], workers=-1)[0] ** 2
+    centred = points - (low + high) / 2
+    volume = (area * normals * centred).sum()
+    # the most it changes when the centre moves to a corner of the box
+    margin = np.abs((area * normals).sum(0)) @ (high - low) / 2
+    return bool(volume + margin < 0)
 
 
 def signed_volume(

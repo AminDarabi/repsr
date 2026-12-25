@@ -10,8 +10,10 @@ import argparse
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import open3d as o3d
@@ -21,23 +23,27 @@ from repsr._cli import CLI
 from repsr.fused import Fused
 from repsr.ipsr import IPSR
 from repsr.psr import PSR
+from repsr.utility import signed_volume
 
 # The defaults of the commands. They are read from the signatures of the
 # functions the commands run: changing a default there changes the command
 # line, and must be changed here too.
-COMMON = {"output": "out/", "plot": 0}
+COMMON = {
+    "output": "out/", "plot": 0, "scale": 1.1, "boundary": "dirichlet",
+    "fewer_cells": False,
+}
 ITERATIONS = {
     "depth": 10, "point_weight": 10.0, "final_point_weight": None,
-    "scale": 1.1, "seed": None, "max_iter": 30, "k_neighbors": 10,
-    "threshold": 0.175, "weighted": False, "save_iters": False,
+    "seed": None, "max_iter": 30, "k_neighbors": 10, "threshold": 0.175,
+    "stop_fraction": 0.001, "weighted": False, "save_iters": False,
+    "init_method": "visibility",
 }
 DEFAULTS = {
-    "psr": (PSR, {**COMMON, "depth": 8, "point_weight": 2.0, "scale": 1.1}),
-    "ipsr": (IPSR, {**COMMON, **ITERATIONS, "init_method": "visibility"}),
+    "psr": (PSR, {**COMMON, "depth": 8, "point_weight": 2.0}),
+    "ipsr": (IPSR, {**COMMON, **ITERATIONS}),
     "fused": (Fused, {
-        **COMMON, **ITERATIONS, "init_method": "visibility",
-        "start_depth": None,
-        "coarse_iters": 5, "watertight": False}),
+        **COMMON, **ITERATIONS, "max_iter": 60, "stop_fraction": 0.01,
+        "watertight": False, "noise": None, "keep_outliers": False}),
 }
 
 
@@ -96,18 +102,21 @@ class ParserTest(unittest.TestCase):
             "3", "-i", "5", "-k", "20", "--threshold", "0.05", "--depth", "8",
             "-pw", "2", "-fpw", "0.5", "--scale", "1.2", "-w", "-s",
             "-p", "4",
-            "--start-depth", "6", "--coarse-iters", "2", "--watertight"])
+            "--boundary", "neumann", "--watertight",
+            "--stop-fraction", "0.05", "--fewer-cells", "--noise", "0.1",
+            "--keep-outliers"])
         self.assertEqual(Fused.keywords(args), {
             "init_method": "random", "seed": 3, "max_iter": 5,
             "k_neighbors": 20, "threshold": 0.05, "depth": 8,
             "point_weight": 2.0, "final_point_weight": 0.5, "scale": 1.2,
-            "weighted": True, "start_depth": 6, "coarse_iters": 2,
-            "watertight": True})
+            "weighted": True, "boundary": "neumann", "watertight": True,
+            "stop_fraction": 0.05, "fewer_cells": True, "noise": 0.1,
+            "keep_outliers": True})
         self.assertEqual((args.output, args.save_iters, args.plot),
                          ("results", True, 4))
 
     def test_options_of_other_commands_are_rejected(self):
-        for command, option in ((IPSR, "--coarse-iters"), (PSR, "--init"),
+        for command, option in ((IPSR, "--noise"), (PSR, "--max-iter"),
                                 (Fused, "--annealing")):
             with self.subTest(command=command.__name__), \
                     contextlib.redirect_stderr(io.StringIO()), \
@@ -229,10 +238,108 @@ class MainTest(unittest.TestCase):
         np.testing.assert_array_equal(saved.points, cloud.points)
         np.testing.assert_allclose(saved.normals, normals[-1], atol=1e-9)
 
-    def test_psr_needs_normals(self):
+    def test_points_and_normals_which_are_not_finite(self):
+        # they are left out: the same volume as without them
+        cloud = o3d.io.read_point_cloud(self.oriented)
+        points, normals = np.array(cloud.points), np.array(cloud.normals)
+        points[::100], points[50::100], normals[::70] = np.nan, np.inf, np.nan
+        cloud.points = o3d.utility.Vector3dVector(points)
+        cloud.normals = o3d.utility.Vector3dVector(normals)
+        path = os.path.join(self.folder.name, "nan.ply")
+        o3d.io.write_point_cloud(path, cloud)
+        for command in DEFAULTS:
+            with self.subTest(command=command):
+                code, out = self.run_main(
+                    command, f"nan_{command}", path, "--depth", "6")
+                self.assertEqual(code, 0)
+                mesh = o3d.io.read_triangle_mesh(os.path.join(out, "mesh.ply"))
+                self.assertAlmostEqual(signed_volume(
+                    mesh.vertices, mesh.triangles) / 3.158, 1.0, delta=0.03)
+                if command != "psr":
+                    self.assertEqual(len(self.read(out)), 1500 - 30)
+
+    def test_no_surface_or_no_place_to_save_it(self):
+        with mock.patch.object(PSR, "mesh",
+                               return_value=o3d.geometry.TriangleMesh()), \
+                self.assertRaises(SystemExit) as stop:
+            self.run_main("psr", "empty", self.oriented)
+        self.assertIn("no surface", str(stop.exception.code))
+        # a file instead of the output directory
         with self.assertRaises(SystemExit) as stop:
-            self.run_main("psr", "psr_unoriented", self.unoriented)
-        self.assertIn("no normals", str(stop.exception.code))
+            self.run_main("psr", "oriented.ply", self.oriented)
+        self.assertIn("no output directory", str(stop.exception.code))
+        # a directory instead of a file of an iteration
+        for name in ("mesh_0", "normals_0"):
+            with self.subTest(name=name):
+                os.makedirs(os.path.join(
+                    self.folder.name, f"no_{name}", f"{name}.ply"))
+                with self.assertRaises(SystemExit) as stop:
+                    self.run_main("fused", f"no_{name}", self.unoriented,
+                                  "--depth", "5", "-i", "1", "-s")
+                self.assertIn("could not write", str(stop.exception.code))
+
+    def test_an_iteration_without_surface(self):
+        # Open3D refuses to write an empty mesh: only the last one matters
+        ball = o3d.geometry.TriangleMesh.create_sphere()
+        with mock.patch.object(IPSR, "function", mock.create_autospec(
+                IPSR.function, return_value=(
+                    [o3d.geometry.TriangleMesh(), ball], [self.truth] * 2))):
+            code, out = self.run_main("ipsr", "no_surface", self.unoriented,
+                                      "-s")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(os.listdir(out)), [
+            "mesh.ply", "mesh_1.ply", "normals.ply", "normals_0.ply",
+            "normals_1.ply"])
+
+    def test_plots_end_with_the_result(self):
+        meshes = [o3d.geometry.TriangleMesh.create_box() for _ in range(5)]
+        for number, expected in ((1, [5]), (2, [1, 5]), (9, [1, 2, 3, 4, 5])):
+            vedo = mock.MagicMock()   # it would open a window
+            with self.subTest(number=number), \
+                    mock.patch.dict(sys.modules, vedo=vedo):
+                PSR.plot(argparse.Namespace(plot=number),
+                         o3d.geometry.PointCloud(), meshes)
+                show = vedo.Plotter.return_value.at.return_value.show
+                self.assertEqual(
+                    [call.args[-1] for call in show.call_args_list],
+                    [f"Iteration {i}" for i in expected])
+
+    def test_psr_turns_inward_normals(self):
+        # they would give a second surface along the reconstruction cube
+        cloud = o3d.io.read_point_cloud(self.oriented)
+        cloud.normals = o3d.utility.Vector3dVector(
+            -np.asarray(cloud.normals))
+        inward = os.path.join(self.folder.name, "inward.ply")
+        o3d.io.write_point_cloud(inward, cloud)
+        volumes = []
+        for path, options, turned in (
+                (self.oriented, (), False), (inward, (), True),
+                (inward, ("--boundary", "neumann"), False)):
+            text = io.StringIO()
+            with self.subTest(path=path, options=options), \
+                    contextlib.redirect_stderr(text):
+                args = parser_of(RePSR).parse_args([
+                    "psr", path, "--depth", "6", *options, "-o",
+                    os.path.join(self.folder.name, "turned")])
+                self.assertEqual(args.cls.main(args), 0)
+                self.assertEqual("turned around" in text.getvalue(), turned)
+                mesh = o3d.io.read_triangle_mesh(
+                    os.path.join(args.output, "mesh.ply"))
+                volumes.append(signed_volume(mesh.vertices, mesh.triangles))
+        self.assertAlmostEqual(volumes[0] / 3.158, 1.0, delta=0.03)
+        self.assertAlmostEqual(volumes[1], volumes[0], places=9)
+        self.assertLess(volumes[2], 0)   # as asked: inside out
+
+    def test_psr_needs_normals(self):
+        cloud = o3d.io.read_point_cloud(self.unoriented)
+        cloud.normals = o3d.utility.Vector3dVector(np.zeros((1500, 3)))
+        zero = os.path.join(self.folder.name, "zero.ply")
+        o3d.io.write_point_cloud(zero, cloud)
+        for path in (self.unoriented, zero):
+            with self.subTest(path=path):
+                with self.assertRaises(SystemExit) as stop:
+                    self.run_main("psr", "psr_unoriented", path)
+                self.assertIn("no normals", str(stop.exception.code))
 
     def test_missing_input(self):
         for command in DEFAULTS:

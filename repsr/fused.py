@@ -1,8 +1,7 @@
 # This file is developed by Amin Darabi as part of the project of
 # the course "Geometric Modeling and shape analysis" (IFT6113) at the
 # Université de Montréal (UdeM) in Fall 2024.
-"""
-Fused iterative Poisson surface reconstruction (iPSR inside the PSR solver).
+"""Fused iterative Poisson surface reconstruction (iPSR inside the PSR solver).
 
 iPSR [Hou et al. 2022] treats screened PSR as a black box: every iteration
 rebuilds the octree, the density estimate, the linear systems and solves them
@@ -16,40 +15,40 @@ inside :mod:`repsr.psr`:
   normals (it is linear in the normals). An iteration applies these
   matrices to the normals, re-solves with conjugate gradients started from
   the previous solution, extracts the surface and updates the normals.
-* Coarse to fine: the iPSR iterations start at a coarse depth, where they
-  are cheap and converge easily, on the samples gathered per cell of that
-  depth; each finer stage inherits the normals of the coarser one, so it
-  only needs a few iterations.
 * As iPSR, the indicator function vanishes on the domain boundary
   (Dirichlet) by default, which fixes the global sign of the normals.
+* The points which are not on the surface are left out, and the noise of the
+  others limits the depth of the iterations: in cells smaller than the noise
+  the surface follows the noise, and its normals are wrong.
 
 The discretisation is the one of :func:`repsr.psr.poisson_reconstruction`
-(the same matrices for every depth, whatever the stage), and the normal
-update and stopping rule are the ones of iPSR: every face adds its
-area-weighted normal to its ``k`` nearest samples, and a stage stops when
-the average of the 0.1% largest normal changes is below ``threshold``
-(0.175 by default, as iPSR).
+(the same matrices for every depth), and the normal update is the one of
+iPSR: every face adds its area-weighted normal to its ``k`` nearest samples.
+The loop stops as iPSR, when the average of the largest normal changes is
+below ``threshold`` (0.175), but over 1% of the samples (``stop_fraction``)
+and not 0.1%: the result is about the same, in fewer iterations.
 
-Example
+Example:
 -------
 >>> import open3d as o3d
 >>> import repsr
 >>> points = o3d.io.read_point_cloud("bunny.ply")
 >>> meshes, normals = repsr.fused_iterative_reconstruction(points)
+
 """
 
 import argparse
 
 import numpy as np
+import open3d as o3d
 import scipy.sparse as sps
+import tqdm
 from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
-import open3d as o3d
-import tqdm
 
 from repsr import psr as P
 from repsr.ipsr import IPSR
-from repsr.utility import initial_normal
+from repsr.utility import estimate_noise, find_outliers, initial_normal
 
 
 def _rows(cols: np.ndarray, vals: np.ndarray, shape: tuple):
@@ -59,10 +58,26 @@ def _rows(cols: np.ndarray, vals: np.ndarray, shape: tuple):
     return sps.csr_matrix((vals[stored], cols[stored], indptr), shape=shape)
 
 
+def _sorted_rows(keys: np.ndarray, cols: np.ndarray, vals: np.ndarray,
+                 size: int):
+    """The sorted unique ``keys``, and the CSR matrix (keys x ``size``) of the
+    entries ``vals`` at the rows ``keys`` and columns ``cols``.
+    """
+    order, start = P._sort(keys)
+    return keys[order[start]], sps.csr_matrix(
+        (vals[order], cols[order], np.append(start, len(keys))),
+        shape=(len(start), size))
+
+
+def _evaluation(dep: P._Depth, x: np.ndarray):
+    """:meth:`repsr.psr._Depth.evaluate` at the points ``x``, as a matrix."""
+    idx, values = P._basis(x, dep.res)
+    return _rows(P._lookup(dep.keys, idx), values, (len(x), len(dep.keys)))
+
+
 def _splat_matrix(x: np.ndarray, weights: np.ndarray, columns: np.ndarray,
                   size: int, depth: int):
-    """
-    :func:`repsr.psr._splat` as a matrix: the keys of the cells reached by
+    """:func:`repsr.psr._splat` as a matrix: the keys of the cells reached by
     the splats of the points ``x`` at a depth, and the sparse matrix (cells x
     ``size``) which splats the values of the columns ``columns`` (one per
     point), times ``weights``.
@@ -74,20 +89,18 @@ def _splat_matrix(x: np.ndarray, weights: np.ndarray, columns: np.ndarray,
     w = np.stack([0.5 * (0.5 - t) ** 2, 0.75 - t ** 2, 0.5 * (0.5 + t) ** 2])
     keys = P._encode(cell, res + 1)[None] + \
         P._encode(P._OFFSETS, res + 1)[:, None]
-    weight = w[P._OFFSETS[:, 0] + 1, :, 0] * w[P._OFFSETS[:, 1] + 1, :, 1] * \
+    values = w[P._OFFSETS[:, 0] + 1, :, 0] * w[P._OFFSETS[:, 1] + 1, :, 1] * \
         w[P._OFFSETS[:, 2] + 1, :, 2] * (weights * res ** 3)[None]
     moved = cell[None] + P._OFFSETS[:, None]
     ok = np.all((moved >= 0) & (moved < res), axis=2)
-    cells, rows = np.unique(keys[ok], return_inverse=True)
-    cols = np.broadcast_to(columns[None], keys.shape)[ok]
-    return cells, sps.csr_matrix((weight[ok], (rows, cols)),
-                                 shape=(len(cells), size))
+    return _sorted_rows(
+        keys[ok], np.broadcast_to(columns[None], keys.shape)[ok], values[ok],
+        size)
 
 
 def _convolution(keys: np.ndarray, m: int, axis: int, shifts, size: int,
                  refine: bool = False):
-    """
-    :func:`repsr.psr._convolve` as a matrix: the keys of the output, and a
+    """:func:`repsr.psr._convolve` as a matrix: the keys of the output, and a
     function giving, for the weights of the shifts, the sparse matrix
     (output x input) of this axis of the convolution. The matrices of
     different weights share their structure.
@@ -98,22 +111,22 @@ def _convolution(keys: np.ndarray, m: int, axis: int, shifts, size: int,
         keys, coord = keys + coord * stride, 2 * coord
     out, cols, taps = [], [], []
     for tap, shift in enumerate(shifts):
-        ok = np.flatnonzero((coord + shift >= 0) & (coord + shift < size))
-        out.append(keys[ok] + shift * stride)
+        to = coord + shift
+        if size == m:
+            to = np.clip(to, 0, m - 1)
+        ok = np.flatnonzero((to >= 0) & (to < size))
+        out.append(keys[ok] + (to - coord)[ok] * stride)
         cols.append(ok)
         taps.append(np.full(len(ok), tap))
-    out, rows = np.unique(np.concatenate(out), return_inverse=True)
-    taps = np.concatenate(taps)
-    # the CSR structure, and the entry stored at every position of its data
-    structure = sps.coo_matrix(
-        (np.arange(1, len(rows) + 1), (rows, np.concatenate(cols))),
-        shape=(len(out), len(keys))).tocsr()
-    taps = taps[structure.data - 1]
+    # the tap of every entry of the matrix (a node on the border may get
+    # several taps of the same cell)
+    out, taps = _sorted_rows(np.concatenate(out), np.concatenate(cols),
+                             np.concatenate(taps), len(keys))
 
     def matrix(weights):
         return sps.csr_matrix(
-            (np.asarray(weights, dtype=np.float64)[taps], structure.indices,
-             structure.indptr), shape=structure.shape)
+            (np.asarray(weights, dtype=np.float64)[taps.data], taps.indices,
+             taps.indptr), shape=taps.shape)
 
     return out, matrix
 
@@ -121,7 +134,8 @@ def _convolution(keys: np.ndarray, m: int, axis: int, shifts, size: int,
 def _restriction(keys: np.ndarray, res: int):
     """:func:`repsr.psr._restrict` as matrices: the keys on the grid ``res``
     of the values on the nodes ``keys`` of the grid ``2 res``, and the
-    sparse matrices of the three axes."""
+    sparse matrices of the three axes.
+    """
     m = 2 * res + 1
     matrices = []
     for axis in range(3):
@@ -129,20 +143,17 @@ def _restriction(keys: np.ndarray, res: int):
         coord = keys // stride % m
         half = keys - (coord - coord // 2) * stride
         odd = np.flatnonzero(coord % 2 == 1)
-        out, rows = np.unique(np.concatenate([half, half[odd] + stride]),
-                              return_inverse=True)
-        matrices.append(sps.csr_matrix((
+        keys, matrix = _sorted_rows(
+            np.concatenate([half, half[odd] + stride]),
+            np.concatenate([np.arange(len(keys)), odd]),
             np.concatenate([np.where(coord % 2 == 1, 0.5, 1.0),
-                            np.full(len(odd), 0.5)]),
-            (rows, np.concatenate([np.arange(len(keys)), odd]))),
-            shape=(len(out), len(keys))))
-        keys = out
+                            np.full(len(odd), 0.5)]), len(keys))
+        matrices.append(matrix)
     return P._encode(P._decode(keys, m), res + 1), matrices
 
 
 class _Divergence:
-    """
-    :func:`repsr.psr._divergence` as matrices: for every axis, the sparse
+    """:func:`repsr.psr._divergence` as matrices: for every axis, the sparse
     matrices of the derivative and of the mass of the hat functions against
     the quadratic B-splines; ``keys`` are the nodes of the result.
     """
@@ -160,9 +171,15 @@ class _Divergence:
             self.steps.append((matrix(grad), matrix(mass / res)))
         self.keys = keys
 
+    def select(self, rows: np.ndarray):
+        """Keep only these nodes of the result."""
+        self.steps[-1] = tuple(matrix[rows] for matrix in self.steps[-1])
+        self.keys = self.keys[rows]
+
     def __call__(self, field: np.ndarray) -> np.ndarray:
         """``<grad phi, V>`` on ``keys`` of the vector field ``(n, 3)``:
-        ``(G x M x M) V_x + (M x G x M) V_y + (M x M x G) V_z``."""
+        ``(G x M x M) V_x + (M x G x M) V_y + (M x M x G) V_z``.
+        """
         out = 0.0
         for component in range(3):
             values = field[:, component]
@@ -173,22 +190,21 @@ class _Divergence:
 
 
 class _RightHandSide:
-    """
-    The divergence of the normal field of a stage, on the active nodes of
-    every depth, as a linear function of the normals: the operations of
-    :meth:`_Problem.divergence` (splats, projections on the hat functions,
-    restrictions and refinements between depths) depend only on the
-    positions of the samples, and are sparse matrices built once.
+    """The divergence of the normal field of the samples, on the active nodes
+    of every depth, as a linear function of the normals: the operations of
+    :func:`repsr.psr.poisson_reconstruction` (splats, projections on the hat
+    functions, restrictions and refinements between depths) depend only on
+    the positions of the samples, and are sparse matrices built once.
     """
 
-    def __init__(self, problem, depth: int, positions: np.ndarray,
-                 level: np.ndarray):
+    def __init__(self, problem):
+        depth, positions, level = \
+            problem.finest, problem.samples, problem.level
         top = np.maximum(np.ceil(level).astype(np.int64), 0)
         frac = np.where(top > 0, 1 - (top - level), 1.0)
         index = np.arange(len(positions))
-        active = [lv.dep.keys for lv in problem.levels[:depth + 1]]
+        active = [lv.dep.keys for lv in problem.levels]
         self.sizes = [len(keys) for keys in active]
-        self.samples = len(positions)
 
         # every sample is splatted at its two nearest depths
         cells, self.splat = [], []
@@ -232,8 +248,8 @@ class _RightHandSide:
             keys = P._encode(P._decode(keys, r // 2 + 1), r + 1)
             refined = _Divergence(keys, r, refine=True)
             node = P._lookup(active[d], refined.keys)
-            entry = [keep, refined, np.flatnonzero(node >= 0),
-                     node[node >= 0], None]
+            refined.select(np.flatnonzero(node >= 0))
+            entry = [keep, refined, node[node >= 0], None]
             if d < depth:
                 matrices = []
                 for axis in range(3):
@@ -241,14 +257,15 @@ class _RightHandSide:
                         keys, r + 1, axis, P._REFINE[0], r, True)
                     matrices.append(matrix(P._REFINE[1]))
                 merged = P._unique(np.concatenate([keys, cells[d]]))
-                entry[4] = (matrices, np.searchsorted(merged, keys),
+                entry[3] = (matrices, np.searchsorted(merged, keys),
                             np.searchsorted(merged, cells[d]), len(merged))
                 keys = merged
             self.coarser[d] = entry
 
     def __call__(self, inward: np.ndarray) -> list:
         """``<grad phi, V>`` on the active nodes of every depth, for the
-        inward normals (times the areas) of the samples of the stage."""
+        inward normals (times the areas) of the samples.
+        """
         depth = len(self.splat) - 1
         fields = [matrix @ inward for matrix in self.splat]
         rhs = [None] * (depth + 1)
@@ -270,10 +287,10 @@ class _RightHandSide:
             rhs[d][nodes] = values[rows]
         field = fields[0]
         for d in range(1, depth + 1):
-            keep, refined, rows, nodes, refine = self.coarser[d]
+            keep, refined, nodes, refine = self.coarser[d]
             if keep is not None:
                 field = field[keep]
-            rhs[d][nodes] += refined(field)[rows]
+            rhs[d][nodes] += refined(field)
             if refine is not None:
                 matrices, to_field, to_splat, size = refine
                 for matrix in matrices:
@@ -286,8 +303,7 @@ class _RightHandSide:
 
 
 class _Level:
-    """
-    The linear system of one depth, which does not depend on the normals:
+    """The linear system of one depth, which does not depend on the normals:
     stiffness + screening matrix on the active nodes, the stiffness between
     the active nodes and the other nodes of their ring, the screening points
     and the interpolation of the coarser solution; and the current solution.
@@ -349,7 +365,8 @@ class _Level:
 
     def interpolation(self, x: np.ndarray):
         """Sparse matrix evaluating the solution up to this depth at ``x``
-        (exact where the corners of the cells of ``x`` are in the ring)."""
+        (exact where the corners of the cells of ``x`` are in the ring).
+        """
         idx, values = P._basis(x, self.dep.res)
         idx = P._lookup(self.total.keys, idx)
         assert np.all(idx >= 0), "points outside the ring of the depth"
@@ -360,7 +377,8 @@ class _Level:
     def solve(self, divergence: np.ndarray, cg_tol: float, cg_iters: int):
         """Solve for this depth given the divergence of the normal field on
         its active nodes and the coarser solution (already solved), starting
-        from the previous solution."""
+        from the previous solution.
+        """
         n = len(self.dep.keys)
         if self.coarser is None:
             chi_ring, chi_points = np.zeros(len(self.total.keys)), 0.0
@@ -387,11 +405,15 @@ class _Level:
 
 class _Problem:
     """Everything of :func:`repsr.psr.poisson_reconstruction` that depends
-    only on the point positions, for all the depths."""
+    only on the point positions, for all the depths.
+    """
 
     def __init__(self, points: np.ndarray, depth: int, full_depth: int,
                  samples_per_node: float, point_weight: float, scale: float,
-                 k_area: int, boundary: str = 'dirichlet'):
+                 k_area: int, boundary: str = "dirichlet",
+                 fewer_cells: bool = False):
+        if boundary not in ("dirichlet", "neumann"):
+            raise ValueError(f"Unknown boundary: {boundary}")
         low, high = points.min(0), points.max(0)
         self.size = (high - low).max() * scale
         self.origin = (low + high) / 2 - self.size / 2
@@ -412,14 +434,14 @@ class _Problem:
             self.count[:, None]
         self.area = samples_per_node * np.bincount(self.group, area)
         self.screen = point_weight * samples_per_node * area.mean()
-        self.level = np.clip(-np.log(self.area / self.count) / np.log(4),
-                             0, depth)
+        self.level = np.clip(
+            -np.log(np.maximum(self.area / self.count, 1e-99)) / np.log(4),
+            0, depth)
         top = np.maximum(np.ceil(self.level).astype(np.int64), 0)
-        self.finest = int(top.max())
-        self.full_depth = min(full_depth, self.finest)
+        self.finest = max(int(top.max()), 1)
+        self.full_depth = min(max(full_depth, 1), self.finest)
 
         # Active nodes of every depth (as repsr.psr).
-        self._right_hand_sides = {}
         self.regions, self.feed, self.levels = {}, {}, []
         for d in range(self.finest + 1):
             r = 1 << d
@@ -429,14 +451,16 @@ class _Problem:
             else:
                 occupied = np.clip(np.floor(self.samples[top >= d] * r),
                                    0, r - 1)
-                self.regions[d] = P._dilate(occupied, r, range(-2, 3))
+                near = 1 if fewer_cells and d == self.finest else 2
+                self.regions[d] = P._dilate(
+                    occupied, r, range(-near, near + 1))
                 self.feed[d] = P._dilate(occupied // 2, r // 2 + 1,
-                                         range(-3, 4))
+                                         range(-near - 1, near + 2))
                 node_keys = P._dilate(P._decode(self.regions[d], r), r + 1,
                                       (0, 1))
             ring = node_keys if d <= self.full_depth else \
                 P._dilate(P._decode(node_keys, r + 1), r + 1, range(-1, 2))
-            if boundary == 'dirichlet':   # no hat on the domain boundary
+            if boundary == "dirichlet":   # no hat on the domain boundary
                 nodes = P._decode(node_keys, r + 1)
                 node_keys = node_keys[np.all((nodes > 0) & (nodes < r), 1)]
             centroid, weight = P._gather(
@@ -445,112 +469,37 @@ class _Problem:
             self.levels.append(_Level(
                 P._Depth(d, node_keys), ring, self.levels[-1] if d else None,
                 centroid, self.screen * r * weight))
+        self.right_hand_side = _RightHandSide(self)
+        # the indicator function: up to the full depth, and the finer ones
+        self.solved = [self.levels[self.full_depth].total] + \
+            [lv.dep for lv in self.levels[self.full_depth + 1:]]
+        self.at_samples = [
+            _evaluation(dep, self.samples) for dep in self.solved]
+        self.octree = P._leaves(
+            [lv.total.keys for lv in self.levels], self.regions,
+            self.full_depth)
 
-    def stage(self, depth: int):
+    def reconstruct(self, normals: np.ndarray, cg_tol: float, cg_iters: int):
+        """Screened PSR of the samples with outward ``normals``; returns the
+        surface (unit cube coordinates).
         """
-        The samples of a stage: the samples gathered per cell of ``depth``
-        (the samples themselves at the finest depth). Returns the stage of
-        every sample, and the positions, weights, areas and splatting levels
-        (capped at ``depth``) of the stage samples.
-        """
-        if depth >= self.finest:
-            group = np.arange(len(self.samples))
-        else:
-            r = 1 << depth
-            cells = np.clip(np.floor(self.samples * r).astype(np.int64),
-                            0, r - 1)
-            _, group = np.unique(P._encode(cells, r), return_inverse=True)
-        count = np.bincount(group, self.count)
-        positions = np.stack([np.bincount(group, self.count * self.samples[
-            :, i]) for i in range(3)], 1) / count[:, None]
-        area = np.bincount(group, self.area)
-        # the deepest member: the stage sample stays inside the octree
-        level = np.zeros(len(count))
-        np.maximum.at(level, group, self.level)
-        return group, positions, count, area, np.minimum(level, depth)
+        divergence = self.right_hand_side(-normals * self.area[:, None])
+        for level, values in zip(self.levels, divergence):
+            level.solve(values, cg_tol, cg_iters)
+        self.iso = np.average(sum(
+            matrix @ dep.coeffs
+            for matrix, dep in zip(self.at_samples, self.solved)),
+            weights=self.count)
+        return P._extract([lv.total for lv in self.levels], self.octree,
+                          self.iso)
 
-    def right_hand_side(self, depth: int, positions: np.ndarray,
-                        level: np.ndarray) -> _RightHandSide:
-        """The divergence of the normal field of the stage ``depth`` (the
-        positions and levels of :meth:`stage`) as a function of its normals,
-        built the first time the stage is used."""
-        if depth not in self._right_hand_sides:
-            self._right_hand_sides[depth] = _RightHandSide(
-                self, depth, positions, level)
-        operator = self._right_hand_sides[depth]
-        assert operator.samples == len(positions), "not the stage samples"
-        return operator
-
-    def divergence(self, depth: int, positions: np.ndarray,
-                   inward: np.ndarray, level: np.ndarray):
-        """Right-hand side <grad phi, V> of every depth up to ``depth``
-        (exactly as repsr.psr, with the splatting levels capped), as node
-        keys and values. The reference of :class:`_RightHandSide`, which
-        does the same with matrices built once; only used by the tests."""
-        top = np.maximum(np.ceil(level).astype(np.int64), 0)
-        frac = np.where(top > 0, 1 - (top - level), 1.0)
-        splats = []
-        for d in range(depth + 1):
-            here = np.concatenate([top == d, top == d + 1])
-            weight = np.concatenate([frac, 1 - frac])[here]
-            splats.append(P._splat(
-                np.concatenate([positions, positions])[here],
-                np.concatenate([inward, inward])[here] * weight[:, None], d))
-        divergence = [None] * (depth + 1)
-        for d in range(depth, -1, -1):
-            part = P._divergence(*splats[d], 1 << d)
-            if d < depth:
-                finer = P._restrict(*divergence[d + 1], 1 << d)
-                part = P._merge(np.concatenate([part[0], finer[0]]),
-                                np.concatenate([part[1], finer[1]]))
-            divergence[d] = part
-        field = splats[0]
-        for d in range(1, depth + 1):
-            r = 1 << d
-            if d > self.full_depth:
-                keep = P._lookup(self.feed[d], field[0]) >= 0
-                field = field[0][keep], field[1][keep]
-            field = P._encode(P._decode(field[0], r // 2 + 1), r + 1), \
-                field[1]
-            part = P._divergence(*field, r, refine=True)
-            keep = P._lookup(self.levels[d].dep.keys, part[0]) >= 0
-            divergence[d] = P._merge(
-                np.concatenate([divergence[d][0], part[0][keep]]),
-                np.concatenate([divergence[d][1], part[1][keep]]))
-            if d < depth:
-                for axis in range(3):
-                    field = P._convolve(*field, r + 1, axis, *P._REFINE, r,
-                                        True)
-                field = P._merge(np.concatenate([field[0], splats[d][0]]),
-                                 np.concatenate([field[1], splats[d][1]]))
-        return divergence
-
-    def reconstruct(self, depth: int, positions: np.ndarray,
-                    count: np.ndarray, area: np.ndarray, level: np.ndarray,
-                    normals: np.ndarray, cg_tol: float, cg_iters: int):
-        """Screened PSR up to ``depth`` of the stage samples with outward
-        ``normals``; returns the surface (unit cube coordinates)."""
-        inward = -normals * area[:, None]
-        divergence = self.right_hand_side(depth, positions, level)(inward)
-        for d in range(depth + 1):
-            self.levels[d].solve(divergence[d], cg_tol, cg_iters)
-
-        base = min(self.full_depth, depth)
-        solved = [self.levels[base].total] + \
-            [lv.dep for lv in self.levels[base + 1:depth + 1]]
-        self.iso = np.average(P._evaluate(solved, positions), weights=count)
-        return P._extract([lv.total for lv in self.levels[:depth + 1]],
-                          self.regions, base, self.iso)
-
-    def inside_out(self, depth: int) -> bool:
+    def inside_out(self) -> bool:
         """Whether the indicator function of the last reconstruction is
         above the iso-value at the corners of the domain (Neumann boundary
-        conditions leave the global sign of the normals free)."""
-        base = min(self.full_depth, depth)
-        solved = [self.levels[base].total] + \
-            [lv.dep for lv in self.levels[base + 1:depth + 1]]
+        conditions leave the global sign of the normals free).
+        """
         corners = P._CORNERS.astype(np.float64)
-        return P._evaluate(solved, corners).mean() > self.iso
+        return P._evaluate(self.solved, corners).mean() > self.iso
 
     def mesh(self, vertices: np.ndarray, triangles: np.ndarray):
         """Open3D mesh in the input coordinates."""
@@ -561,12 +510,14 @@ class _Problem:
 
 
 def _update_normals(normals, vertices, triangles, tree, k, weighted):
-    """iPSR normal update: every face adds its area-weighted normal (divided
+    """IPSR normal update: every face adds its area-weighted normal (divided
     by the distance when ``weighted``) to its ``k`` nearest samples. A sample
-    keeps its normal when it gets no vote, or votes which cancel out."""
+    keeps its normal when it gets no vote, or votes which cancel out.
+    """
     tri = vertices[triangles]
     face_normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    k = min(k, tree.n)
+    # with most of the samples, the votes of all the sides cancel out
+    k = min(k, max(tree.n // 2, 1))
     distances, neighbors = tree.query(tri.mean(1), k, workers=-1)
     distances, neighbors = distances.reshape(len(tri), k), \
         neighbors.reshape(len(tri), k)
@@ -588,48 +539,51 @@ def _update_normals(normals, vertices, triangles, tree, k, weighted):
 
 def fused_iterative_reconstruction(
     points: o3d.geometry.PointCloud,
-    max_iter: int = 30,
+    max_iter: int = 60,
     depth: int = 10,
     k_neighbors: int = 10,
     threshold: float = 0.175,
-    init_method: str = 'visibility',
+    init_method: str = "visibility",
     weighted: bool = False,
     point_weight: float = 10.0,
     final_point_weight: float | None = None,
-    start_depth: int | None = None,
-    coarse_iters: int = 5,
-    boundary: str = 'dirichlet',
+    boundary: str = "dirichlet",
     scale: float = 1.1,
     seed: int | None = None,
+    noise: float | None = None,
+    keep_outliers: bool = False,
     watertight: bool = False,
     full_depth: int = 5,
     samples_per_node: float = 1.5,
     k_area: int = 16,
     cg_tol: float = 1e-3,
-    cg_iters: int = 100
+    cg_iters: int = 100,
+    stop_fraction: float = 0.01,
+    fewer_cells: bool = False,
 ) -> tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]:
-    """
-    Iterative Poisson surface reconstruction with the iPSR loop fused into
-    the Python PSR solver, coarse to fine.
+    """Iterative Poisson surface reconstruction with the iPSR loop fused into
+    the Python PSR solver.
 
     Parameters
     ----------
     points : o3d.geometry.PointCloud
         Input point cloud (normals are not used)
     max_iter : int, optional
-        Maximum number of iterations at the finest depth, by default 30
+        Maximum number of iterations, by default 60 (few clouds need more
+        than 15)
     depth : int, optional
         Maximum octree depth, by default 10 (sparse regions stop earlier)
     k_neighbors : int, optional
         Number of samples every face votes for, by default 10
     threshold : float, optional
-        A stage stops when the average of the 0.1% largest normal changes
-        is below it, by default 0.175 (as iPSR; a smaller one costs more
-        iterations for the same result, and is never reached on noisy points)
+        The loop stops when the average of the largest normal changes (see
+        ``stop_fraction``) is below it, by default 0.175 (as iPSR; a smaller
+        one costs more iterations for the same result, and is never reached on
+        noisy points)
     init_method : str, optional
-        Initial normals of the first stage, by default "visibility" (the
-        one of iPSR: as good as random ones on clean points, better on noisy
-        ones, and the same at every run)
+        Initial normals, by default "visibility" (the one of iPSR: about the
+        same result as from random ones, in fewer iterations, and the same
+        at every run). For open surfaces, see ``boundary``
         [random, estimate, heuristic, visibility]
     weighted : bool, optional
         Divide the face normals by their distance to the samples
@@ -637,132 +591,163 @@ def fused_iterative_reconstruction(
         Screening weight, by default 10 (as iPSR)
     final_point_weight : float, optional
         Screening weight of the final reconstruction only, by default None
-        (the same as ``point_weight``). For noisy points: a lower one, e.g.
-        2, gives a smoother and more accurate surface from the same normals
-        (iPSR, section 6.2); on clean points it loses detail. The systems
-        are built a second time for it
-    start_depth : int, optional
-        Depth of the first stage, by default two depths above the finest one
-    coarse_iters : int, optional
-        Maximum number of iterations of the stages before the finest one,
-        by default 5
+        (``point_weight``, but at most 2 for noisy points, see ``noise``). A
+        lower one gives a smoother and more accurate surface from the same
+        normals of noisy points (iPSR, section 6.2); on clean points it loses
+        detail. The systems are built a second time for it
     boundary : str, optional
         Boundary condition of the indicator function on the domain, by
         default "dirichlet" (zero, as iPSR: the outside is outside); with
-        "neumann" (as Open3D and repsr.psr) the sign of the normals is free
-        and fixed at the end
+        "neumann" (as Open3D) the sign of the normals is free
+        and fixed at the end, and the surface is open where it reaches the
+        border: for open surfaces which span the points, e.g. a terrain.
+        Start from ``init_method="estimate"`` then: the visibility normals
+        of a surface which is seen from both sides say nothing
     scale : float, optional
         Ratio between the reconstruction cube and the bounding box of the
         points, by default 1.1
     seed : int, optional
         Seed of the random and heuristic initial normals, by default None
         (not reproducible)
+    noise : float, optional
+        Standard deviation of the noise of the points, in their unit, by
+        default None (:func:`repsr.utility.estimate_noise`, one value for
+        the whole cloud). The cells of the iterations are at least 1.6 times
+        as wide, and the final mesh is reconstructed one depth finer. With 0,
+        only ``depth`` and the density of the points limit the depth
+    keep_outliers : bool, optional
+        Use all the points, by default False: the ones which are not on the
+        surface (:func:`repsr.utility.find_outliers`) are left out, and take
+        the normal of the nearest other point
     watertight : bool, optional
         Reconstruct the last mesh with Open3D (the official PoissonRecon)
-        from the input points and the final normals, by default False (the
-        meshes of the NumPy solver are closed too)
+        from the final normals and the points which are not outliers, by
+        default False: about half the triangles, but the mesh can be open on
+        the border of the domain and have edges with more than two triangles
+        (without it, the mesh is always closed with the "dirichlet" boundary)
     full_depth, samples_per_node, k_area, cg_tol, cg_iters : optional
         Parameters of :func:`repsr.psr.poisson_reconstruction`
+    stop_fraction : float, optional
+        Part of the samples, the ones whose normals change the most, over
+        which the stopping rule averages, by default 0.01 (1%). With a larger
+        one the loop stops earlier: the 0.001 of iPSR is slower with about
+        the same result, much larger ones often stop too early
+    fewer_cells : bool, optional
+        Parameter of :func:`repsr.psr.poisson_reconstruction`
 
     Returns
     -------
     tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]
         The mesh of every iteration (the last one is reconstructed with the
         final normals) and the normals of the input points used for it
+
     """
+    if not 0 < stop_fraction <= 1:
+        raise ValueError(f"stop_fraction not in (0, 1]: {stop_fraction}")
+    x = np.asarray(points.points, dtype=np.float64)
+    outliers = np.zeros(len(x), dtype=bool) if keep_outliers else \
+        find_outliers(x)
+    # the point of the others from which every point takes its normal
+    used = np.cumsum(~outliers) - 1
+    used[outliers] = cKDTree(x[~outliers]).query(x[outliers])[1]
+    x = x[~outliers]
 
-    problem = _Problem(np.asarray(points.points, dtype=np.float64), depth,
-                       full_depth, samples_per_node, point_weight, scale,
-                       k_area, boundary)
-    finest = problem.finest
-    start = finest - 2 if start_depth is None else start_depth
-    stages = list(range(max(min(start, finest), 1), finest + 1))
-
-    meshes, normals_out = [], []
-    normals = previous = None
-    bar = tqdm.tqdm(total=sum(
-        max_iter if d == finest else coarse_iters for d in stages))
-    for d in stages:
-        group, positions, count, area, level = problem.stage(d)
-        if normals is None:
-            cloud = o3d.geometry.PointCloud(
-                o3d.utility.Vector3dVector(positions))
-            normals = initial_normal(cloud, method=init_method, seed=seed)
-        else:   # inherit the normals of the coarser stage
-            first = np.zeros(len(count), dtype=np.int64)
-            first[group] = np.arange(len(group))
-            normals = normals[previous[first]]
-        previous = group
-        tree = cKDTree(positions)
-        iters = max_iter if d == finest else coarse_iters
-        for _ in range(iters):
-            bar.update()
-            vertices, triangles = problem.reconstruct(
-                d, positions, count, area, level, normals, cg_tol, cg_iters)
-            meshes.append(problem.mesh(vertices, triangles))
-            normals_out.append(normals[group][problem.group])
-            new = _update_normals(normals, vertices, triangles, tree,
-                                  k_neighbors, weighted)
-            change = np.linalg.norm(new - normals, axis=1)
-            top = np.sort(change)[-int(np.ceil(len(change) / 1000)):]
-            normals = new
-            if top.mean() < threshold:
-                break
-        if d != finest:   # the matrices of a finished stage are not needed
-            problem._right_hand_sides.pop(d, None)
-    bar.close()
-
-    # final reconstruction with the final normals (iPSR, Algorithm 1)
+    if noise is None:
+        noise = estimate_noise(x, closed=boundary == "dirichlet")
+    final_depth = depth
+    if noise > 0:
+        cells = np.ptp(x, axis=0).max() * scale / (1.6 * noise)
+        limit = max(int(np.log2(cells)), 1)
+        depth, final_depth = min(depth, limit), min(depth, limit + 1)
+        if final_point_weight is None:
+            final_point_weight = min(point_weight, 2.0)
     if final_point_weight is None:
         final_point_weight = point_weight
-    if final_point_weight != point_weight:
-        # the same samples and stage, the systems of another screening
+
+    problem = _Problem(x, depth, full_depth, samples_per_node, point_weight,
+                       scale, k_area, boundary, fewer_cells)
+    tree = cKDTree(problem.samples)
+    cloud = o3d.geometry.PointCloud(
+        o3d.utility.Vector3dVector(problem.samples))
+    normals = initial_normal(cloud, method=init_method, seed=seed,
+                             most=max(20000, len(problem.samples) // 10))
+
+    found = f"depth {problem.finest}"
+    if noise > 0:
+        found += f", noise {noise:.2g}"
+    if outliers.any():
+        found += f", {outliers.sum()} outliers"
+    meshes, normals_out = [], []
+    for _ in tqdm.trange(max_iter, desc=found):
+        vertices, triangles = problem.reconstruct(normals, cg_tol, cg_iters)
+        meshes.append(problem.mesh(vertices, triangles))
+        normals_out.append(normals[problem.group][used])
+        new = _update_normals(normals, vertices, triangles, tree,
+                              k_neighbors, weighted)
+        change = np.linalg.norm(new - normals, axis=1)
+        top = np.sort(change)[-int(np.ceil(len(change) * stop_fraction)):]
+        normals = new
+        if top.mean() < threshold:
+            break
+
+    # final reconstruction with the final normals (iPSR, Algorithm 1)
+    if not watertight and \
+            (final_point_weight, final_depth) != (point_weight, depth):
+        # the systems of another screening or depth
+        normals = normals[problem.group]
         problem = None   # the systems of the iterations are freed first
-        problem = _Problem(np.asarray(points.points, dtype=np.float64),
-                           depth, full_depth, samples_per_node,
-                           final_point_weight, scale, k_area, boundary)
-        group, positions, count, area, level = problem.stage(finest)
-    vertices, triangles = problem.reconstruct(
-        finest, positions, count, area, level, normals, cg_tol, cg_iters)
-    if problem.inside_out(finest):
+        problem = _Problem(x, final_depth, full_depth, samples_per_node,
+                           final_point_weight, scale, k_area, boundary,
+                           fewer_cells)
+        # the points of a cell have the same normal, also in finer cells
+        first = np.zeros(len(problem.samples), dtype=np.int64)
+        first[problem.group] = np.arange(len(x))
+        normals = normals[first]
+    vertices, triangles = problem.reconstruct(normals, cg_tol, cg_iters)
+    if problem.inside_out():
         normals, triangles = -normals, triangles[:, ::-1]
     mesh = problem.mesh(vertices, triangles)
-    normals_out.append(normals[group][problem.group])
+    normals = normals[problem.group]
+    normals_out.append(normals[used])
     if watertight:   # the same normals, the official reconstruction
-        cloud = o3d.geometry.PointCloud(
-            o3d.utility.Vector3dVector(np.asarray(points.points)))
-        cloud.normals = o3d.utility.Vector3dVector(normals_out[-1])
+        problem = None   # the systems are freed first
+        cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(x))
+        cloud.normals = o3d.utility.Vector3dVector(normals)
         mesh = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-            cloud, depth=depth, scale=scale,
+            cloud, depth=final_depth, scale=scale,
             point_weight=final_point_weight)[0]
     meshes.append(mesh)
     return meshes, normals_out
 
 
 class Fused(IPSR):
-    """iPSR fused into the NumPy Poisson solver, coarse to fine."""
+    """iPSR fused into the NumPy Poisson solver."""
 
     function = staticmethod(fused_iterative_reconstruction)
 
     @classmethod
     def parser_handler(cls, parser: argparse.ArgumentParser) -> None:
-        """Add the arguments of the stages of the fused iPSR."""
+        """Add the arguments of the fused iPSR."""
         super().parser_handler(parser)
         parser.add_argument(
-            "--start-depth",
-            type=int, default=cls.default("start_depth"),
-            help="Depth of the first stage (default: finest depth - 2)",
+            "--noise",
+            type=float, default=cls.default("noise"),
+            help="Standard deviation of the noise of the points, in their "
+            "unit; it limits the depth of the iterations and the screening "
+            "of the final mesh, 0 for no limit (default: estimated from the "
+            "points)",
         )
         parser.add_argument(
-            "--coarse-iters",
-            type=int, default=cls.default("coarse_iters"),
-            help="Maximum iterations of the stages before the finest one "
-            "(default: %(default)s)",
+            "--keep-outliers",
+            action="store_true", default=cls.default("keep_outliers"),
+            help="Use all the points; by default, the ones which are far "
+            "from the others and not on a surface are left out",
         )
         parser.add_argument(
             "--watertight",
             action="store_true", default=cls.default("watertight"),
             help="Reconstruct the final mesh with Open3D (the official "
-            "PoissonRecon) from the final normals (the meshes of the NumPy "
-            "solver are closed too)",
+            "PoissonRecon) from the final normals: half the triangles, but "
+            "it can be open (the default mesh is closed, except with "
+            "--boundary neumann)",
         )

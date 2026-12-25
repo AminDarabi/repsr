@@ -6,14 +6,18 @@
 A compact re-implementation of Screened Poisson Surface Reconstruction
 (Kazhdan & Hoppe, 2013), written to be read and compared against the
 official C++ implementation (PoissonRecon, used through Open3D), whose
-discretisation it follows (first-order elements, Neumann boundary):
+discretisation it follows (first-order elements):
 
-    E(chi) = int |grad chi - V|^2
-             + alpha * spn * Area / N * sum_d 2^d * sum_{cells c of depth d}
-                                          W_c (chi(p_c) - 1/2)^2
+    E_d(chi) = int |grad chi - V|^2
+               + alpha * spn * Area / N * 2^d * sum_{cells c of depth d}
+                                            W_c (chi(p_c) - 1/2)^2
 
-* ``chi`` is the indicator function (1 inside); ``V`` is the inward normal
-  field. Every sample is splatted with quadratic B-splines (as PoissonRecon,
+for every depth ``d`` in turn, where ``chi`` is the sum of the depths up to
+``d`` and only the part of depth ``d`` is unknown.
+
+* ``chi`` is the indicator function: it rises by about ``spn`` across the
+  surface, around 1/2; ``V`` is ``spn`` times the inward normal field. Every
+  sample is splatted with quadratic B-splines (as PoissonRecon,
   ``NORMAL_DEGREE = 2``) at the depth where an octree cell holds about
   ``samples_per_node`` samples (``spn``), interpolating between the two
   nearest depths; the octree is not refined beyond that depth.
@@ -41,8 +45,9 @@ of each depth; the B-spline operations are separable, one axis at a time.
 Known differences from the C++ code: the density comes from k-NN instead of
 a splatted kernel density, linear systems are solved by conjugate gradients
 instead of Gauss-Seidel, the active nodes are those within two cells of the
-samples, and the polygons of the surface in every leaf are filled with
-triangles around their centre: about 2x more triangles.
+samples, the polygons of the surface in every leaf are filled with triangles
+around their centre (about 2x more triangles), and the boundary condition is
+Dirichlet by default (as iPSR; Neumann in PoissonRecon and Open3D).
 
 Example:
 -------
@@ -62,6 +67,7 @@ from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
 
 from repsr._solver import _SolverCLI
+from repsr.utility import normals_point_inward
 
 # corner c of a cell sits at offset ((c >> 0) & 1, (c >> 1) & 1, (c >> 2) & 1)
 _CORNERS = np.array([[(c >> a) & 1 for a in range(3)] for c in range(8)])
@@ -129,9 +135,10 @@ def _lookup(sorted_keys: np.ndarray, query: np.ndarray) -> np.ndarray:
 
 def _sort(keys: np.ndarray):
     """Sorting order of ``keys`` and the start of every run of equal keys
-    (faster than ``np.unique`` with inverse).
+    (faster than ``np.unique`` with inverse; the stable sort is the fastest
+    on keys made of a few sorted parts, as most of them here).
     """
-    order = np.argsort(keys)
+    order = np.argsort(keys, kind="stable")
     keys = keys[order]
     start = np.r_[True, keys[1:] != keys[:-1]][:len(keys)]
     return order, np.flatnonzero(start)
@@ -139,7 +146,7 @@ def _sort(keys: np.ndarray):
 
 def _unique(keys: np.ndarray) -> np.ndarray:
     """Sorted unique keys."""
-    keys = np.sort(keys)
+    keys = np.sort(keys, kind="stable")
     return keys[np.r_[True, keys[1:] != keys[:-1]]] if len(keys) else keys
 
 
@@ -159,7 +166,10 @@ def _convolve(keys, vals, m, axis, shifts, weights, size, refine=False):
     """One axis of a separable convolution of sparse data on the grid ``m^3``:
     the value at a grid point is added, times ``weights[k]``, ``shifts[k]``
     further along ``axis`` (after doubling the coordinate when ``refine``);
-    the points outside ``[0, size)`` are dropped.
+    the points outside ``[0, size)`` are dropped. The nodes (``size == m``)
+    are moved to the border instead: the hats of the border nodes continue
+    outside the domain as constants, where the splines of the border cells
+    reach.
     """
     stride = m ** (2 - axis)
     coord = keys // stride % m
@@ -167,8 +177,11 @@ def _convolve(keys, vals, m, axis, shifts, weights, size, refine=False):
         keys, coord = keys + coord * stride, 2 * coord
     out_keys, out_vals = [], []
     for shift, weight in zip(shifts, weights):
-        ok = (coord + shift >= 0) & (coord + shift < size)
-        out_keys.append(keys[ok] + shift * stride)
+        to = coord + shift
+        if size == m:
+            to = np.clip(to, 0, m - 1)
+        ok = (to >= 0) & (to < size)
+        out_keys.append(keys[ok] + (to - coord)[ok] * stride)
         out_vals.append(vals[ok] * weight)
     return _merge(np.concatenate(out_keys), np.concatenate(out_vals))
 
@@ -315,7 +328,7 @@ def _stiffness(nodes: np.ndarray, offset: np.ndarray, res: int) -> np.ndarray:
 
 def _solve_depth(
     dep: _Depth, coarser, points: np.ndarray, weights: np.ndarray,
-    divergence: tuple, cg_tol: float, cg_iters: int,
+    divergence: tuple, cg_tol: float, cg_iters: int, boundary: str,
 ) -> _Depth:
     """Solve for the coefficients of ``dep``, with the screening ``points``
     (cell centroids) and ``weights`` of the depth, given ``coarser``: the
@@ -377,9 +390,15 @@ def _solve_depth(
     rhs += np.bincount(idx.ravel(), target.ravel(), minlength=n)
 
     matrix = matrix + screening.tocsr()
-    diag = matrix.diagonal()
-    precond = sps.diags(1.0 / np.where(diag > 0, diag, 1.0))
-    dep.coeffs, _ = cg(matrix, rhs, rtol=cg_tol, maxiter=cg_iters, M=precond)
+    free = np.arange(n)
+    if boundary == "dirichlet":   # zero at the nodes on the domain boundary
+        free = np.delete(free, edge)
+        matrix = matrix[free][:, free]
+    if len(free):
+        diag = matrix.diagonal()
+        precond = sps.diags(1.0 / np.where(diag > 0, diag, 1.0))
+        dep.coeffs[free], _ = cg(matrix, rhs[free], rtol=cg_tol,
+                                 maxiter=cg_iters, M=precond)
     total = _Depth(dep.depth, ring)
     total.coeffs = chi_ring
     total.coeffs[in_ring] += dep.coeffs
@@ -410,7 +429,8 @@ def _surface(leaves: dict, values: dict):
 
     def find(cells):
         """The leaves holding cells of the finest grid: their number (-1
-        outside the domain) and size, in cells of the finest grid."""
+        outside the domain) and size, in cells of the finest grid.
+        """
         number = np.full(cells.shape[:-1], -1, dtype=np.int64)
         size = np.zeros(cells.shape[:-1], dtype=np.int64)
         left = np.nonzero(np.all((cells >= 0) & (cells < res), axis=-1))
@@ -528,24 +548,24 @@ def _fill(vertices: np.ndarray, u: np.ndarray, v: np.ndarray,
         np.stack([u, v, number[loop]], 1)[kept[loop]]
 
 
-def _extract(totals: list, regions: dict, base: int, iso: float):
-    """Iso-surface of the indicator function on the leaves of the octree, whose
-    cells of depth ``d`` are ``regions[d]`` (all of them up to ``base``).
-    ``totals[d]`` is the function up to depth ``d``, around its active nodes.
+def _leaves(keys: list, regions: dict, base: int):
+    """The leaves of the octree, whose cells of depth ``d`` are ``regions[d]``
+    (all of them up to ``base``), with values on the nodes ``keys[d]``.
+
+    Returns their sorted keys for every depth, the index of the node at each
+    of their 8 corners, and the nodes which every depth ``d > base`` shares
+    with the coarser one: their indices in both.
     """
-    finest = len(totals) - 1
-
-    # The whole function at the nodes of every depth: the finer depths only
-    # change the nodes which they share.
-    nodal = [total.coeffs - iso for total in totals]
+    finest = len(keys) - 1
+    shared = {}
     for d in range(finest, base, -1):
-        ijk = _decode(totals[d].keys, (1 << d) + 1)
-        shared = np.flatnonzero(np.all(ijk % 2 == 0, axis=1))
-        idx = _lookup(totals[d - 1].keys,
-                      _encode(ijk[shared] // 2, (1 << d) // 2 + 1))
-        nodal[d - 1][idx[idx >= 0]] = nodal[d][shared[idx >= 0]]
+        ijk = _decode(keys[d], (1 << d) + 1)
+        fine = np.flatnonzero(np.all(ijk % 2 == 0, axis=1))
+        coarse = _lookup(keys[d - 1],
+                         _encode(ijk[fine] // 2, (1 << d) // 2 + 1))
+        shared[d] = fine[coarse >= 0], coarse[coarse >= 0]
 
-    leaves, values = {}, {}
+    leaves, corners = {}, {}
     cells = regions[base]
     for d in range(base, finest + 1):
         r = 1 << d
@@ -556,13 +576,27 @@ def _extract(totals: list, regions: dict, base: int, iso: float):
             children = np.sort(_encode(children, 2 * r), axis=None)
             cells = cells[~split]
         # corners 4..7 are above corners 0..3: the next keys
-        idx = _lookup(totals[d].keys, _encode(
+        idx = _lookup(keys[d], _encode(
             _decode(cells, r), r + 1)[:, None] + _encode(_CORNERS[:4], r + 1))
         leaves[d] = cells
-        values[d] = nodal[d][np.concatenate([idx, idx + 1], 1)]
+        corners[d] = np.concatenate([idx, idx + 1], 1)
         if d < finest:
             cells = children
-    return _surface(leaves, values)
+    return leaves, corners, shared
+
+
+def _extract(totals: list, octree: tuple, iso: float):
+    """Iso-surface of the indicator function on the leaves of the ``octree``
+    (:func:`_leaves`). ``totals[d]`` is the function up to depth ``d``, around
+    its active nodes.
+    """
+    leaves, corners, shared = octree
+    # The whole function at the nodes of every depth: the finer depths only
+    # change the nodes which they share.
+    nodal = [total.coeffs - iso for total in totals]
+    for d, (fine, coarse) in shared.items():
+        nodal[d - 1][coarse] = nodal[d][fine]
+    return _surface(leaves, {d: nodal[d][corners[d]] for d in leaves})
 
 
 def poisson_reconstruction(
@@ -576,7 +610,10 @@ def poisson_reconstruction(
     k_area: int = 16,
     cg_tol: float = 1e-3,
     cg_iters: int = 100,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    boundary: str = "dirichlet",
+    densities: bool = True,
+    fewer_cells: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Screened Poisson surface reconstruction of an oriented point cloud.
 
     Parameters
@@ -605,18 +642,40 @@ def poisson_reconstruction(
         Relative tolerance and maximum iterations of the conjugate gradient
         solve of every depth (PoissonRecon also solves approximately, with 8
         Gauss-Seidel sweeps per depth)
+    boundary : str, optional
+        Boundary condition of the indicator function on the reconstruction
+        cube, by default "dirichlet" (zero, as iPSR: the surface is closed, and
+        outliers do much less harm; the normals must point outward, with inward
+        ones a second surface appears along the cube); with "neumann" (as
+        Open3D) its normal derivative is zero: the surface is open where it
+        reaches the cube, for open surfaces which span the points, e.g. a
+        terrain
+    densities : bool, optional
+        Compute the density at the vertices, by default True
+    fewer_cells : bool, optional
+        Keep the octree cells within one cell of the samples at the finest
+        depth (which has most of the cells), by default False (two, as at the
+        other depths): less time and memory where the samples are dense, a
+        little less accurate where they are sparse
 
     Returns
     -------
-    tuple[np.ndarray, np.ndarray, np.ndarray]
+    tuple[np.ndarray, np.ndarray, np.ndarray | None]
         Vertices ``(v, 3)``, triangles ``(f, 3)`` with outward orientation
         (a closed surface, except where it leaves the reconstruction cube),
-        and the number of input samples within two finest cells of every
-        vertex (to trim low density regions, as Open3D's densities).
+        and the octree depth where a cell holds ``samples_per_node`` samples,
+        at every vertex (to trim low density regions, as Open3D's densities).
 
     """
     points = np.asarray(points, dtype=np.float64)
+    # a normal which is not finite counts as a null one: no direction
     normals = np.asarray(normals, dtype=np.float64)
+    normals = np.where(
+        np.isfinite(normals).all(1, keepdims=True), normals, 0.0)
+    if not normals.any():
+        raise ValueError("all the normals are zero or not finite")
+    if boundary not in ("neumann", "dirichlet"):
+        raise ValueError(f"Unknown boundary: {boundary}")
 
     # Map the points into the unit cube.
     low, high = points.min(0), points.max(0)
@@ -651,16 +710,17 @@ def poisson_reconstruction(
 
     # Splatting depth: where a cell holds samples_per_node samples, split
     # between the two nearest depths; no refinement beyond it.
-    level = np.clip(-np.log(sample_area / count) / np.log(4), 0, depth)
+    level = np.clip(-np.log(np.maximum(sample_area / count, 1e-99)) /
+                    np.log(4), 0, depth)
     top = np.maximum(np.ceil(level).astype(np.int64), 0)
     frac = np.where(top > 0, 1 - (top - level), 1.0)
-    finest = int(top.max())
-    full_depth = min(full_depth, finest)
+    finest = max(int(top.max()), 1)
+    full_depth = min(max(full_depth, 1), finest)
 
     # Active nodes of every depth: complete up to full_depth, then the
     # corners of the cells within two cells of a sample refined to the depth
-    # (whose right-hand side needs the normal field of the coarser depth on
-    # the parent cells within three: ``feed``).
+    # (one at the finest depth with ``fewer_cells``). The right-hand side needs
+    # the normal field of the coarser depth one parent cell farther: ``feed``.
     regions, feed, depths = {}, {}, []
     for d in range(finest + 1):
         r = 1 << d
@@ -669,8 +729,10 @@ def poisson_reconstruction(
             node_keys = np.arange((r + 1) ** 3, dtype=np.int64)
         else:
             occupied = np.clip(np.floor(samples[top >= d] * r), 0, r - 1)
-            regions[d] = _dilate(occupied, r, range(-2, 3))
-            feed[d] = _dilate(occupied // 2, r // 2 + 1, range(-3, 4))
+            near = 1 if fewer_cells and d == finest else 2
+            regions[d] = _dilate(occupied, r, range(-near, near + 1))
+            feed[d] = _dilate(occupied // 2, r // 2 + 1,
+                              range(-near - 1, near + 2))
             node_keys = _dilate(_decode(regions[d], r), r + 1, (0, 1))
         depths.append(_Depth(d, node_keys))
 
@@ -678,7 +740,8 @@ def poisson_reconstruction(
     # right-hand side of depth d, <grad phi, V>, adds the projection of the
     # splats of finer depths (restricted depth by depth) and of the coarser
     # ones (refined depth by depth, only near the active cells of the depth).
-    # Both are exact.
+    # Both are exact, except at the border of the domain, where the refinement
+    # drops the splines of the cells outside.
     splats = []
     for d in range(finest + 1):
         here = np.concatenate([top == d, top == d + 1])
@@ -721,16 +784,19 @@ def poisson_reconstruction(
                                    regions[d] if d > full_depth else None)
         totals.append(_solve_depth(
             dep, totals[-1] if d else None, centroid,
-            screen * dep.res * weight, divergence[d], cg_tol, cg_iters))
+            screen * dep.res * weight, divergence[d], cg_tol, cg_iters,
+            boundary))
     del splats, divergence, field
     solved = [totals[full_depth]] + depths[full_depth + 1:]
     iso = np.average(_evaluate(solved, samples), weights=count)
-    vertices, triangles = _extract(totals, regions, full_depth, iso)
-    densities = tree.query_ball_point(
-        vertices, r=2.0 / (1 << finest), return_length=True,
-        workers=-1).astype(np.float64)
-
-    return vertices * size + origin, triangles, densities
+    vertices, triangles = _extract(totals, _leaves(
+        [total.keys for total in totals], regions, full_depth), iso)
+    if not densities:
+        return vertices * size + origin, triangles, None
+    k = max(k, 1)
+    radius = tree.query(vertices, [k], workers=-1)[0][:, 0]
+    return vertices * size + origin, triangles, -np.log(
+        samples_per_node * np.pi * radius ** 2 / k) / np.log(4)
 
 
 class PSR(_SolverCLI):
@@ -742,12 +808,19 @@ class PSR(_SolverCLI):
     def main(cls, args: argparse.Namespace) -> int:
         """Reconstruct the oriented input points, save and plot the mesh."""
         points = cls.load(args)
-        if not points.has_normals():
+        normals = np.asarray(points.normals)
+        if not normals[np.isfinite(normals).all(1)].any():
             sys.exit(f"repsr: error: {args.input} has no normals (psr needs "
                      "oriented points; ipsr and fused do not)")
+        if args.boundary == "dirichlet" and normals_point_inward(
+                np.asarray(points.points), normals):
+            print("repsr: the normals point inward, they are turned around "
+                  "(to keep them, e.g. for a room seen from inside, use "
+                  "--boundary neumann)", file=sys.stderr)
+            normals = -normals
         vertices, triangles, _ = cls.function(
-            np.asarray(points.points), np.asarray(points.normals),
-            **cls.keywords(args),
+            np.asarray(points.points), normals,
+            **cls.keywords(args), densities=False,
         )
         meshes = [cls.mesh(vertices, triangles)]
         cls.save(args, points, meshes)

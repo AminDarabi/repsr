@@ -65,7 +65,7 @@ COMMON = {
 }
 BASELINES = {
     'fused': {
-        **COMMON, 'threshold': 0.01, 'start_depth': None, 'coarse_iters': 5,
+        **COMMON, 'threshold': 0.01, 'stop_fraction': 0.001,
         'boundary': 'dirichlet', 'watertight': False, 'full_depth': 5,
         'samples_per_node': 1.5, 'k_area': 16, 'cg_tol': 1e-3,
         'cg_iters': 100,
@@ -88,8 +88,6 @@ COMMON_VARIATIONS = [
 ]
 VARIATIONS = {
     'fused': COMMON_VARIATIONS + [
-        ('start_depth', 4), ('start_depth', 5), ('start_depth', 99),
-        ('coarse_iters', 2), ('coarse_iters', 10),
         ('boundary', 'neumann'), ('watertight', True),
         ('cg_tol', 1e-2), ('cg_tol', 1e-5),
     ],
@@ -103,9 +101,9 @@ METRICS = {
     'time_s': 'wall time of the reconstruction call (not the scoring)',
     'peak_memory_mb': 'peak memory of the process of the run, with the '
                       'libraries and the scoring',
-    'iterations': 'normal updates done (all the stages for fused)',
-    'stage_iterations': 'fused: updates per stage, coarse to fine '
-                        '[samples of the stage, updates]',
+    'iterations': 'normal updates done',
+    'stage_iterations': '[samples, updates]; one entry per stage in the '
+                        'logs of the versions of fused with stages',
     'converged': 'the last stopping measure is below the threshold',
     'history': 'per update: the stopping measure (mean of the 0.1% largest '
                'normal changes), the mean change, the faces of the mesh; '

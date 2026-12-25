@@ -54,6 +54,9 @@ def iterative_poisson_reconstruction(
     final_point_weight: float | None = None,
     scale: float = 1.1,
     seed: int | None = None,
+    boundary: str = "dirichlet",
+    stop_fraction: float = 0.001,
+    fewer_cells: bool = False,
 ) -> tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]:
     """Do Iterative Poisson surface reconstruction.
 
@@ -71,8 +74,8 @@ def iterative_poisson_reconstruction(
     k_neighbors : int, optional
         Number of neighbors to consider, by default 10
     threshold : float, optional
-        The iterations stop when the average of the 0.1% largest normal
-        changes is below it, by default 0.175 (as iPSR)
+        The iterations stop when the average of the largest normal changes
+        (see ``stop_fraction``) is below it, by default 0.175 (as iPSR)
     init_method : str, optional
         Method to estimate initial normals, by default "visibility" (the
         one of iPSR; with random normals some runs do not converge)
@@ -92,28 +95,47 @@ def iterative_poisson_reconstruction(
         points, by default 1.1
     seed : int, optional
         Seed of the initial normals, by default None (not reproducible)
+    boundary : str, optional
+        Boundary condition of :func:`repsr.psr.poisson_reconstruction`, by
+        default "dirichlet" (as iPSR: the outside is outside, and the loop
+        also converges from random normals); "neumann" leaves the global sign
+        of the normals free, and is for open surfaces which span the points,
+        e.g. a terrain. Start from ``init_method="estimate"`` then
+    stop_fraction : float, optional
+        Part of the points, the ones whose normals change the most, over which
+        the stopping rule averages, by default 0.001 (0.1%, as iPSR). With a
+        larger one the iterations stop earlier: 0.01 is faster with about the
+        same result, much larger ones often stop too early
+    fewer_cells : bool, optional
+        Parameter of :func:`repsr.psr.poisson_reconstruction`
 
     Returns
     -------
     tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]
         The mesh of every iteration and the normals it was reconstructed
         from; the last mesh is reconstructed with the final normals and
-        oriented outward (the solver leaves the global sign of the normals
-        free)
+        oriented outward (with the "neumann" boundary, the solver leaves the
+        global sign of the normals free)
 
     """
+    if not 0 < stop_fraction <= 1:
+        error_message = f"stop_fraction not in (0, 1]: {stop_fraction}"
+        raise ValueError(error_message)
     positions = np.asarray(points.points)
     # a copy: the point cloud of the caller is left untouched
     cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
     current = initial_normal(cloud, method=init_method, seed=seed)
     kd_tree = sp.spatial.KDTree(positions)
+    # added to the distances when weighted, whatever the unit of the points
+    epsilon = 1e-6 * scale * np.ptp(positions, axis=0).max()
 
     def reconstruct(
         normals: np.ndarray, weight: float = point_weight,
     ) -> o3d.geometry.TriangleMesh:
         vertices, triangles, _ = poisson_reconstruction(
             positions, normals, depth=depth, point_weight=weight,
-            scale=scale,
+            scale=scale, boundary=boundary, densities=False,
+            fewer_cells=fewer_cells,
         )
         return o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(vertices),
@@ -130,7 +152,8 @@ def iterative_poisson_reconstruction(
         meshes.append(mesh)
         normals.append(current)
 
-        k = min(k_neighbors, len(positions))
+        # with most of the points, the votes of all the sides cancel out
+        k = min(k_neighbors, max(len(positions) // 2, 1))
 
         surfaces_normals = calculate_surfaces_normals(mesh)
         distances, neighbors = kd_tree.query(
@@ -143,7 +166,8 @@ def iterative_poisson_reconstruction(
 
         # every face votes for its nearest samples with its normal, divided by
         # the distance when weighted
-        divisor = distances + 1e-6 if weighted else np.ones_like(distances)
+        divisor = distances + epsilon if weighted else \
+            np.ones_like(distances)
         # filled, not stacked: bincount returns integers when there is no face
         new_normals = np.empty((len(positions), 3))
         for i in range(3):
@@ -169,9 +193,9 @@ def iterative_poisson_reconstruction(
             new_normals, axis=1,
         )[:, None]
 
-        # iPSR: the average of the 0.1% largest normal changes
+        # iPSR: the average of the largest normal changes (0.1% of them)
         change = np.linalg.norm(new_normals - current, axis=1)
-        top = np.sort(change)[-int(np.ceil(len(change) / 1000)):]
+        top = np.sort(change)[-int(np.ceil(len(change) * stop_fraction)):]
         current = new_normals
         if top.mean() < threshold:
             break
@@ -182,7 +206,7 @@ def iterative_poisson_reconstruction(
         point_weight if final_point_weight is None else final_point_weight,
     )
     if signed_volume(mesh.vertices, mesh.triangles) < 0:
-        # inside out: the solver does not fix the global sign of the normals
+        # inside out: Neumann does not fix the global sign of the normals
         current = -current
         mesh.triangles = o3d.utility.Vector3iVector(
             np.asarray(mesh.triangles)[:, ::-1],
@@ -209,8 +233,8 @@ class IPSR(_SolverCLI):
             type=str, default=cls.default("init_method"),
             choices=["random", "estimate", "heuristic", "visibility"],
             help="Method to estimate initial normals; visibility is the one "
-            "of iPSR, hidden point removal from 26 viewpoints "
-            "(default: %(default)s)",
+            "of iPSR, hidden point removal from 26 viewpoints; use estimate "
+            "for open surfaces (default: %(default)s)",
         )
 
         parser.add_argument(
@@ -226,16 +250,25 @@ class IPSR(_SolverCLI):
         parser.add_argument(
             "--threshold",
             type=float, default=cls.default("threshold"),
-            help="Threshold for convergence, on the mean of the 0.1%% "
-            "largest normal changes (default: %(default)s)",
+            help="Threshold for convergence, on the mean of the largest "
+            "normal changes, see --stop-fraction (default: %(default)s)",
+        )
+        parser.add_argument(
+            "--stop-fraction",
+            type=float, default=cls.default("stop_fraction"),
+            help="Part of the normals, the ones which change the most, which "
+            "--threshold looks at, from 0 to 1. A larger one stops earlier: "
+            "0.01 is faster than the 0.001 of iPSR with about the same "
+            "result, much larger ones often stop too early "
+            "(default: %(default)s)",
         )
 
         parser.add_argument(
             "--final-point-weight", "-fpw",
             type=float, default=cls.default("final_point_weight"),
             help="Screening weight of the final mesh only; for noisy points, "
-            "a lower one than the point weight, e.g. 2 "
-            "(default: the point weight)",
+            "a lower one than the point weight, e.g. 2 (default: the point "
+            "weight; for fused, at most 2 when it finds noise)",
         )
         parser.add_argument(
             "--weighted", "-w",

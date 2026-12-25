@@ -74,6 +74,22 @@ class _SolverCLI(CLI):
             "of the points (default: %(default)s)",
         )
         parser.add_argument(
+            "--boundary",
+            type=str, default=cls.default("boundary"),
+            choices=["dirichlet", "neumann"],
+            help="Boundary condition on the reconstruction cube: dirichlet "
+            "closes the surface (psr turns inward normals around for it), "
+            "neumann is for open surfaces which span the points, e.g. a "
+            "terrain (default: %(default)s)",
+        )
+        parser.add_argument(
+            "--fewer-cells",
+            action="store_true", default=cls.default("fewer_cells"),
+            help="Keep fewer octree cells around the points at the finest "
+            "depth: less time and memory on large dense point clouds, a "
+            "little less accurate on sparse ones",
+        )
+        parser.add_argument(
             "--plot", "-p",
             type=int, default=0,
             help="Number of iterations to plot (default: %(default)s)",
@@ -81,10 +97,17 @@ class _SolverCLI(CLI):
 
     @classmethod
     def load(cls, args: argparse.Namespace) -> o3d.geometry.PointCloud:
-        """Read the input point cloud (exit if there is none)."""
-        points = o3d.io.read_point_cloud(args.input)
+        """Read the input point cloud, without the points which are not finite,
+        and create the output directory (exit if one of them fails).
+        """
+        points = o3d.io.read_point_cloud(
+            args.input, remove_nan_points=True, remove_infinite_points=True)
         if not points.has_points():
             sys.exit(f"repsr: error: no points could be read from {args.input}")
+        try:
+            os.makedirs(args.output, exist_ok=True)
+        except OSError as error:
+            sys.exit(f"repsr: error: no output directory: {error}")
         return points
 
     @classmethod
@@ -106,28 +129,33 @@ class _SolverCLI(CLI):
         meshes: list[o3d.geometry.TriangleMesh],
         normals: list[np.ndarray] | None = None,
     ) -> None:
-        """Save the last mesh and normals in the output directory.
+        """Save the last mesh and normals in the output directory (exit if
+        there is no surface, or if they cannot be saved).
 
         With ``--save-iters``, also the mesh and the normals of every
         iteration. The normals are saved on a copy of the points.
 
         """
-        os.makedirs(args.output, exist_ok=True)
+        if not meshes[-1].has_triangles():
+            sys.exit("repsr: error: no surface was found, nothing is saved")
         cloud = o3d.geometry.PointCloud(points.points)
 
         def write(suffix: str, index: int) -> None:
-            # binary: ASCII files only keep 6 significant digits
-            o3d.io.write_triangle_mesh(
+            # binary: ASCII files only keep 6 significant digits. Open3D
+            # refuses the empty mesh of an iteration without surface
+            done = o3d.io.write_triangle_mesh(
                 os.path.join(args.output, f"mesh{suffix}.ply"),
                 meshes[index], write_ascii=False, write_vertex_normals=False,
                 write_vertex_colors=False, write_triangle_uvs=False,
-            )
+            ) or not meshes[index].has_triangles()
             if normals is not None:
                 cloud.normals = o3d.utility.Vector3dVector(normals[index])
-                o3d.io.write_point_cloud(
+                done &= o3d.io.write_point_cloud(
                     os.path.join(args.output, f"normals{suffix}.ply"),
                     cloud, write_ascii=False,
                 )
+            if not done:
+                sys.exit(f"repsr: error: could not write in {args.output}")
 
         write("", -1)
         if getattr(args, "save_iters", False):
@@ -149,8 +177,9 @@ class _SolverCLI(CLI):
         # here and not at the top: vedo (and VTK) is only needed to plot
         from vedo import Arrows, Mesh, Plotter, Points  # noqa: PLC0415
 
+        # from the last one: --plot 1 shows the result
         selected = np.unique(
-            np.linspace(0, len(meshes) - 1, args.plot, dtype=int),
+            np.linspace(len(meshes) - 1, 0, args.plot, dtype=int),
         )
         titles = [f"Iteration {i + 1}" for i in selected]
         positions = np.asarray(points.points)
