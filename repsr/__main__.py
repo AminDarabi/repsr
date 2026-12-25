@@ -1,6 +1,8 @@
-# This python script is developed by Amin Darabi as part of the project of
-# the course "Geometric Modeling and shape analysis" (IFT6113) at the
-# Université de Montréal (UdeM) in Fall 2024.
+# Copyright (c) 2024-2026 Amin Darabi
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# This project started as a course project (IFT6113, Université de Montréal,
+# Fall 2024) and has been developed further since then.
 """Command line interface for repsr.
 
 Reconstruct the surface of a point cloud, save and plot the results.

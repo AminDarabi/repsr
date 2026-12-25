@@ -1,6 +1,8 @@
-# This file is developed by Amin Darabi as part of the project of
-# the course "Geometric Modeling and shape analysis" (IFT6113) at the
-# Université de Montréal (UdeM) in Fall 2024.
+# Copyright (c) 2024-2026 Amin Darabi
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# This project started as a course project (IFT6113, Université de Montréal,
+# Fall 2024) and has been developed further since then.
 """Fused iterative Poisson surface reconstruction (iPSR inside the PSR solver).
 
 iPSR [Hou et al. 2022] treats screened PSR as a black box: every iteration
