@@ -103,8 +103,9 @@ iPSR repeats two steps: reconstruct the surface from the current normals with PS
 
 Fused iPSR keeps these two steps, and changes how they run:
 1. **Build once.** Everything that depends only on the point positions is built one time: samples, density, octree, the matrices of the linear systems, and the matrices that give the right-hand side from the normals. An iteration applies these matrices to the normals, solves starting from the previous solution, extracts the surface and updates the normals.
-2. **Zero on the boundary.** As in the original iPSR, the indicator function is zero on the boundary of the domain (Dirichlet). This fixes which side is outside, so the loop also converges from random normals (`--init random`). `repsr ipsr` does the same.
-3. **Noise and outliers.** The noise of the points limits the depth of the iterations, and the points which are not on the surface are left out (see [Noisy points](#noisy-points) and [Outliers](#outliers)).
+2. **Noise and outliers.** The noise of the points limits the depth of the iterations, and the points which are not on the surface are left out (see [Noisy points](#noisy-points) and [Outliers](#outliers)).
+
+As in the original iPSR, the indicator function is zero on the boundary of the domain (Dirichlet). This fixes which side is outside, so the loop also converges from random normals (`--init random`). `repsr ipsr` does the same.
 
 Both start from the visibility based normals of iPSR by default. On closed shapes `fused` does not need them: it ends at about the same result from random normals. But they save iterations, and give the same result at every run.
 
