@@ -2,15 +2,17 @@
 
 **Surface reconstruction from point clouds, with or without normals, in simple Python.**
 
+[![Website](https://img.shields.io/badge/Website-0b5cc4)](https://amindarabi.github.io/repsr/) [![Guide](https://img.shields.io/badge/Guide-0b5cc4)](https://amindarabi.github.io/repsr/guide.html) [![Python API](https://img.shields.io/badge/Python_API-0b5cc4)](https://amindarabi.github.io/repsr/api/repsr.html)
+
 ![Points of the Stanford Armadillo with random normals, and the surface which repsr fused reconstructs from them in 5 iterations](docs/images/point-cloud-to-mesh-without-normals.webp)
 
 *100,000 points with random normals (blue: inward, sand: outward), and their surface after every iteration of `repsr fused`.*
 
-`repsr` is an implementation of Poisson surface reconstruction (PSR) and iterative Poisson surface reconstruction (iPSR) which is easy to use, read, understand and hack. There is nothing to compile, and no GPU or training is needed.
+`repsr` is an implementation of Poisson surface reconstruction (PSR) and iterative Poisson surface reconstruction (iPSR) which is easy to use, read, understand and hack. It also has `fused`, a slightly improved iPSR which is faster and handles noise and outliers. There is nothing to compile, and no GPU or training is needed.
 
 | Command | For points | What it is |
 |---|---|---|
-| [`repsr fused`](repsr/fused.py) | without normals | a faster iPSR, which also handles noise and outliers. **Start with this one** |
+| [`repsr fused`](repsr/fused.py) | without normals | the improved iPSR, with the loop inside the solver. **Start with this one** |
 | [`repsr ipsr`](repsr/ipsr.py) | without normals | iPSR: it runs PSR in a loop and estimates the normals on the way |
 | [`repsr psr`](repsr/psr.py) | with normals | screened PSR, with the same discretization as the official C++ code |
 
@@ -36,12 +38,7 @@ meshes, normals = repsr.fused_iterative_reconstruction(points)
 o3d.io.write_triangle_mesh("mesh.ply", meshes[-1])
 ```
 
-## Documentation
-- [Website](https://amindarabi.github.io/repsr/): results, pictures and how it works
-- [Guide](https://amindarabi.github.io/repsr/guide.html): all the options, noisy points, outliers and open surfaces
-- [Python functions](https://amindarabi.github.io/repsr/api/repsr.html)
-
-To run the tests: `python -m unittest discover -s tests`
+To run the tests, clone the repository and run `python -m unittest discover -s tests` in it.
 
 ## Acknowledgment
 This project started as my course project in [Geometric Modeling and Shape Analysis (IFT6113)](https://www-labs.iro.umontreal.ca/~bmpix/teaching/6113), taught by Prof. [Mikhail Bessmeltsev](http://www-labs.iro.umontreal.ca/~bmpix/) at the Université de Montréal in Fall 2024, and I have developed it further since then. I really appreciate Mikhail for the awesome course and his great presentation. It helped me dive into the field and learn a lot!
