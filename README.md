@@ -15,7 +15,7 @@ Each one is in one Python file which you can read and change.
 ## Installation
 With Python 3.10 or later:
 ```bash
-pip install git+https://github.com/AminDarabi/re_ipsr
+pip install git+https://github.com/AminDarabi/repsr
 ```
 To change the code, clone the repository and run `pip install -e .` in it.
 

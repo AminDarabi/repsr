@@ -1,6 +1,6 @@
 # repsr: options, method and results
 
-`repsr` reconstructs surfaces from point clouds, with or without normals. The [README](https://github.com/AminDarabi/re_ipsr) shows how to install and start it. This page has the rest:
+`repsr` reconstructs surfaces from point clouds, with or without normals. The [README](https://github.com/AminDarabi/repsr) shows how to install and start it. This page has the rest:
 - [Options](#options)
 - [Noisy points](#noisy-points), [outliers](#outliers) and [open surfaces](#open-surfaces)
 - [Use in Python](#use-in-python)
@@ -98,7 +98,7 @@ meshes, normals = repsr.iterative_poisson_reconstruction(points)
 ```
 Both return the mesh of every iteration (the last one is the result) and the normals.
 
-[`repsr/psr.py`](https://github.com/AminDarabi/re_ipsr/blob/main/repsr/psr.py) re-implements screened Poisson surface reconstruction with NumPy and SciPy only, following the discretization of the official code: adaptive octree with density-dependent depth, quadratic B-spline normal field, hierarchical trilinear basis with depth-weighted screening, cascadic conjugate gradient solve, SciPy KD-tree for the sample density, and surface extraction without cracks between cells of different sizes. It takes arrays:
+[`repsr/psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) re-implements screened Poisson surface reconstruction with NumPy and SciPy only, following the discretization of the official code: adaptive octree with density-dependent depth, quadratic B-spline normal field, hierarchical trilinear basis with depth-weighted screening, cascadic conjugate gradient solve, SciPy KD-tree for the sample density, and surface extraction without cracks between cells of different sizes. It takes arrays:
 ```python
 vertices, triangles, densities = repsr.poisson_reconstruction(points, normals, depth=8)
 ```

@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/AminDarabi/re_ipsr"
+Homepage = "https://github.com/AminDarabi/repsr"
 
 [project.scripts]
 repsr = "repsr.__main__:RePSR.start"
