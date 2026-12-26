@@ -2,7 +2,7 @@
 
 **Surface reconstruction from point clouds, with or without normals, in simple Python.**
 
-[![Website](https://img.shields.io/badge/Website-0b5cc4)](https://amindarabi.github.io/repsr/) [![Guide](https://img.shields.io/badge/Guide-0b5cc4)](https://amindarabi.github.io/repsr/guide.html) [![Python API](https://img.shields.io/badge/Python_API-0b5cc4)](https://amindarabi.github.io/repsr/api/repsr.html)
+[![Website](https://img.shields.io/badge/Website-0b5cc4)](https://amindarabi.github.io/repsr/) [![Guide](https://img.shields.io/badge/Guide-0b5cc4)](https://amindarabi.github.io/repsr/repsr.html) [![Python API](https://img.shields.io/badge/Python_API-0b5cc4)](https://amindarabi.github.io/repsr/repsr.html#api)
 
 ![Points of the Stanford Armadillo with random normals, and the surface which repsr fused reconstructs from them in 5 iterations](docs/images/point-cloud-to-mesh-without-normals.webp)
 

@@ -1,5 +1,5 @@
-# Builds the website from docs/, with the pages of the Python functions made
-# by pdoc from their docstrings, and publishes it on GitHub Pages.
+# Builds the website with pdoc, and publishes it on GitHub Pages. Its text is in
+# repsr/home.md, repsr/guide.md and the docstrings, its style in docs/template.
 # Settings > Pages > Source must be "GitHub Actions".
 name: Website
 
@@ -29,17 +29,13 @@ jobs:
       - name: System libraries of Open3D
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libgomp1 libx11-6
       - name: Install repsr and pdoc
-        run: pip install . "pdoc>=16,<17"
-      # before Jekyll, which copies these files as they are
-      - name: Pages of the Python functions
-        run: pdoc --docformat numpy --output-directory docs/api repsr
-      - uses: actions/jekyll-build-pages@v1
-        with:
-          source: ./docs
-          destination: ./_site
+        run: pip install -e ".[pdoc]"
+      # to see it on your computer, run this line and open docs/index.html
+      - name: Website
+        run: pdoc ./repsr -o docs -t docs/template -d numpy --no-search --no-include-undocumented
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: ./_site
+          path: docs
 
   deploy:
     needs: build

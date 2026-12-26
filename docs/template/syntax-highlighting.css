@@ -1,0 +1,8 @@
+/* The colors of the code. This file replaces the one of pdoc, which is for
+   light pages only: these follow theme.css. The classes are those of
+   Pygments: k = keyword, s = string, m = number, c = comment. */
+.pdoc-code { background: var(--code); }
+.pdoc-code [class^="k"], .pdoc-code .ow { color: var(--link); }
+.pdoc-code [class^="s"], .pdoc-code [class^="m"] { color: var(--link-hover); }
+.pdoc-code [class^="c"], .pdoc-code .sd, .pdoc-code .linenos { color: var(--muted); }
+.pdoc-code .linenos { padding-right: 1.25rem; }

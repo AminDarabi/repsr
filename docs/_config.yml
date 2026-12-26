@@ -1,4 +1,0 @@
-# GitHub Pages builds the site with it: index.html is copied as it is, and
-# guide.md becomes guide.html with _layouts/default.html.
-title: repsr
-description: "All the options of repsr, how its iterative Poisson surface reconstruction works, and the results on scans, noisy points and outliers."

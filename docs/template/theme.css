@@ -1,0 +1,31 @@
+/* The colors, for light and dark. The names are those of pdoc's theme.css,
+   which this file replaces. Blue and sand are the colors of the pictures:
+   normals which point inward and outward. */
+:root {
+  color-scheme: light dark;
+  --pdoc-background: #ffffff;
+  --text: #1c2128;
+  --muted: #57606c;
+  --link: #0b5cc4;
+  --link-hover: #8f5a12;
+  --code: #f4f6f8;
+  --accent2: #d5dbe2;
+  --active: #fff1cf;
+
+  --accent: var(--code);
+  --name: var(--link-hover);
+  --def: var(--muted);
+  --annotation: var(--link);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --pdoc-background: #0d1117;
+    --text: #e6e9ee;
+    --muted: #9ba6b4;
+    --link: #6ea8ff;
+    --link-hover: #f0c48a;
+    --code: #161c25;
+    --accent2: #2b3441;
+    --active: #3a2f1c;
+  }
+}

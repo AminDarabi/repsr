@@ -1,0 +1,25 @@
+/* Where things are on the page. This file replaces the one of pdoc. */
+:root { --width: 50rem; }
+body {
+  margin: 0;
+  background: var(--pdoc-background);
+  color: var(--text);
+  font: 1.0625rem/1.65 system-ui, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+}
+.bar, .page, body > footer { width: min(var(--width), 100% - 2.5rem); margin-inline: auto; }
+.bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1.75rem; padding: 1.25rem 0; }
+.bar a { color: var(--muted); text-decoration: none; }
+.bar a:hover { color: var(--text); }
+.bar .name { margin-right: auto; color: var(--text); font: 600 1.15rem var(--mono); }
+body > footer { margin-top: 4rem; padding: 2rem 0 4rem; border-top: 1px solid var(--accent2); }
+
+/* The contents of the guide: above the text, or beside it on a wide screen */
+nav { margin: 1rem 0 2.5rem; }
+nav ul { margin: 0; padding: 0; list-style: none; }
+nav ul ul { padding-left: 1rem; }
+nav li a { display: block; padding: .2rem 0; overflow-wrap: anywhere; }
+@media (min-width: 64rem) {
+  :root:has(nav) { --width: 69rem; }
+  .page:has(nav) { display: grid; padding-top: .5rem; grid-template-columns: 15rem minmax(0, 1fr); gap: 4rem; align-items: start; }
+  nav { position: sticky; top: 0; max-height: 100vh; margin: 0; padding: 1.75rem 0; overflow: auto; scrollbar-width: thin; }
+}

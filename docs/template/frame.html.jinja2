@@ -1,0 +1,31 @@
+{# What all the pages share: the bar at the top, and the last lines. #}
+{% extends "default/frame.html.jinja2" %}
+{% block body %}
+<header class="bar">
+    <a class="name" href="index.html">repsr</a>
+    <a href="index.html#results">Results</a>
+    <a href="repsr.html">Guide</a>
+    <a href="repsr.html#api">API</a>
+    <a href="https://github.com/AminDarabi/repsr">GitHub</a>
+</header>
+<div class="page">
+    {% block content %}{% endblock %}
+</div>
+<footer class="pdoc">
+    By <a href="https://amin.darabi.one">Amin Darabi</a>, with the
+    <a href="https://github.com/AminDarabi/repsr/blob/main/LICENSE">BSD 2-Clause license</a>.
+    Made with <a href="https://pdoc.dev">pdoc</a>.
+</footer>
+<script>
+    for (const block of document.querySelectorAll('main div.pdoc-code:not(:has(.linenos))')) {
+        const button = document.createElement('button')
+        button.textContent = 'Copy'
+        button.onclick = async () => {
+            await navigator.clipboard.writeText(block.querySelector('code').textContent.trim())
+            button.textContent = 'Copied'
+            setTimeout(() => button.textContent = 'Copy', 2000)
+        }
+        block.append(button)
+    }
+</script>
+{% endblock %}
