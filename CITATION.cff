@@ -1,0 +1,73 @@
+cff-version: 1.2.0
+message: >-
+  If you use repsr in your work, please cite it, together with the papers of
+  the method you used: PSR for `repsr psr`, PSR and iPSR for `repsr ipsr` and
+  `repsr fused`. They are listed under "references" in this file.
+type: software
+title: "repsr: Poisson surface reconstruction of point clouds in Python"
+abstract: >-
+  Simple Python implementation of Poisson surface reconstruction (PSR) and
+  iterative PSR (iPSR), with a slightly improved, faster iPSR for noise and
+  outliers. It turns point clouds into meshes, with or without normals.
+authors:
+  - given-names: Amin
+    family-names: Darabi
+version: 0.3.1
+license: BSD-2-Clause
+repository-code: https://github.com/AminDarabi/repsr
+url: https://amindarabi.github.io/repsr/
+keywords:
+  - surface reconstruction
+  - point cloud
+  - Poisson surface reconstruction
+  - iPSR
+  - normal estimation
+  - mesh
+references:
+  - type: conference-paper
+    title: Poisson Surface Reconstruction
+    authors:
+      - given-names: Michael
+        family-names: Kazhdan
+      - given-names: Matthew
+        family-names: Bolitho
+      - given-names: Hugues
+        family-names: Hoppe
+    collection-title: Symposium on Geometry Processing
+    year: 2006
+    start: 61
+    end: 70
+    doi: 10.2312/SGP/SGP06/061-070
+  - type: article
+    title: Screened Poisson Surface Reconstruction
+    authors:
+      - given-names: Michael
+        family-names: Kazhdan
+      - given-names: Hugues
+        family-names: Hoppe
+    journal: ACM Transactions on Graphics
+    volume: 32
+    issue: 3
+    year: 2013
+    doi: 10.1145/2487228.2487237
+  - type: article
+    title: >-
+      Iterative Poisson Surface Reconstruction (iPSR) for Unoriented Points
+    authors:
+      - given-names: Fei
+        family-names: Hou
+      - given-names: Chiyu
+        family-names: Wang
+      - given-names: Wencheng
+        family-names: Wang
+      - given-names: Hong
+        family-names: Qin
+      - given-names: Chen
+        family-names: Qian
+      - given-names: Ying
+        family-names: He
+    journal: ACM Transactions on Graphics
+    volume: 41
+    issue: 4
+    year: 2022
+    doi: 10.1145/3528223.3530096
