@@ -12,6 +12,7 @@ abstract: >-
 authors:
   - given-names: Amin
     family-names: Darabi
+    orcid: https://orcid.org/0009-0006-9199-7353
 version: 0.3.1
 license: BSD-2-Clause
 repository-code: https://github.com/AminDarabi/repsr

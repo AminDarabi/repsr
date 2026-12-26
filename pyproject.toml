@@ -19,6 +19,9 @@ dependencies = [
     "tqdm>=4.66",
 ]
 
+[project.optional-dependencies]
+pdoc = ["pdoc>=16,<17"]
+
 [project.urls]
 Homepage = "https://github.com/AminDarabi/repsr"
 
