@@ -6,8 +6,8 @@ message: >-
 type: software
 title: "repsr: Poisson surface reconstruction of point clouds in Python"
 abstract: >-
-  Simple Python implementation of Poisson surface reconstruction (PSR) and
-  iterative PSR (iPSR), with a slightly improved, faster iPSR for noise and
+  Simple Python implementation of Poisson surface reconstruction (PSR),
+  iterative PSR (iPSR) and fused iPSR, a faster variant for noise and
   outliers. It turns point clouds into meshes, with or without normals.
 authors:
   - given-names: Amin

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "repsr"
 dynamic = ["version"]
-description = "Simple Python implementation of Poisson surface reconstruction (PSR) and iterative PSR (iPSR), with a slightly improved, faster iPSR for noise and outliers"
+description = "Simple Python implementation of Poisson surface reconstruction (PSR), iterative PSR (iPSR) and fused iPSR, a faster variant for noise and outliers"
 readme = "README.md"
 license = "BSD-2-Clause"
 license-files = ["LICENSE"]

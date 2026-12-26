@@ -1,6 +1,6 @@
 # Point clouds to surfaces, without normals
 
-repsr is a simple Python implementation of Poisson surface reconstruction (PSR) and iterative PSR (iPSR), with a slightly improved iPSR which is faster and handles noise and outliers. It is easy to use, read and hack. There is nothing to compile, and no GPU or training is needed.
+repsr is a simple Python implementation of Poisson surface reconstruction (PSR), iterative PSR (iPSR) and fused iPSR, a faster variant for noise and outliers. It is easy to use, read and hack. There is nothing to compile, and no GPU or training is needed.
 
 ```bash
 pip install git+https://github.com/AminDarabi/repsr
