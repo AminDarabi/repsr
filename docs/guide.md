@@ -96,7 +96,7 @@ points = o3d.io.read_point_cloud("points.ply")
 meshes, normals = repsr.fused_iterative_reconstruction(points)
 meshes, normals = repsr.iterative_poisson_reconstruction(points)
 ```
-Both return the mesh of every iteration (the last one is the result) and the normals.
+Both return the mesh of every iteration (the last one is the result) and the normals. All the parameters are in the [documentation of the functions](https://amindarabi.github.io/repsr/api/repsr.html).
 
 [`repsr/psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) re-implements screened Poisson surface reconstruction with NumPy and SciPy only, following the discretization of the official code: adaptive octree with density-dependent depth, quadratic B-spline normal field, hierarchical trilinear basis with depth-weighted screening, cascadic conjugate gradient solve, SciPy KD-tree for the sample density, and surface extraction without cracks between cells of different sizes. It takes arrays:
 ```python

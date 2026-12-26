@@ -1,0 +1,52 @@
+# Builds the website from docs/, with the pages of the Python functions made
+# by pdoc from their docstrings, and publishes it on GitHub Pages.
+# Settings > Pages > Source must be "GitHub Actions".
+name: Website
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # pdoc imports the package, so its dependencies are needed too
+      - name: System libraries of Open3D
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libgomp1 libx11-6
+      - name: Install repsr and pdoc
+        run: pip install . "pdoc>=16,<17"
+      # before Jekyll, which copies these files as they are
+      - name: Pages of the Python functions
+        run: pdoc --docformat numpy --output-directory docs/api repsr
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./docs
+          destination: ./_site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./_site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
