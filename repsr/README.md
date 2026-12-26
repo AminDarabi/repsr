@@ -1,6 +1,6 @@
 # Guide
 
-repsr reconstructs surfaces from point clouds, with or without normals. The [first page](index.html) shows how to install and start it. This page has the rest.
+repsr reconstructs surfaces from point clouds, with or without normals. The [website](https://amindarabi.github.io/repsr/) shows how to install and start it. This page has the options, the method and [the files of the code](#the-code). The results are in the [technical report](https://amindarabi.github.io/repsr/report.html).
 
 ## Options
 ```bash
@@ -91,7 +91,7 @@ points = o3d.io.read_point_cloud("points.ply")
 meshes, normals = repsr.fused_iterative_reconstruction(points)
 meshes, normals = repsr.iterative_poisson_reconstruction(points)
 ```
-Both return the mesh of every iteration (the last one is the result) and the normals. All the parameters are in the [documentation of the functions](#api).
+Both return the mesh of every iteration (the last one is the result) and the normals. All the parameters are in the [documentation of the functions](https://amindarabi.github.io/repsr/repsr.html#api).
 
 [`repsr/psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) re-implements screened Poisson surface reconstruction with NumPy and SciPy only, following the discretization of the official code: adaptive octree with density-dependent depth, quadratic B-spline normal field, hierarchical trilinear basis with depth-weighted screening, cascadic conjugate gradient solve, SciPy KD-tree for the sample density, and surface extraction without cracks between cells of different sizes. It takes arrays:
 ```python
@@ -110,46 +110,15 @@ Both start from the visibility based normals of iPSR by default. On closed shape
 
 The normal update is that of iPSR: every face adds its area-weighted normal to its k nearest samples. The loop stops when the average of the 0.1% largest normal changes is below 0.175 in iPSR and `ipsr`, and that of the 1% largest ones in `fused`: on noisy points a few normals keep changing for long, without an effect on the surface.
 
-## Results
-### Scans
-Both commands with their default options, on 20 scans of the reconstruction benchmark of Berger et al. (5 shapes; sparse, dense, noisy and multi-view stereo style scans; 1,200 to 29,000 points), on a laptop:
+The [technical report](https://amindarabi.github.io/repsr/report.html) explains the method in detail.
 
-| Mean over the 20 scans | `repsr ipsr` | `repsr fused` |
-|---|---|---|
-| Volume overlap with the true shape (IoU) | 82.6% | 82.8% |
-| Normals on the correct side | 98.4% | 98.3% |
-| Time | 14 s | 1.5 s |
-| Peak memory | 343 MB | 382 MB |
-
-So `fused` gives the same result as iPSR on the 15 clean scans, and a better one on average on the 5 noisy scans (IoU 83.8% against 82.4%), with a little more memory. It is 2.5 to 6 times faster on the clean scans, and 13 to 22 times on the noisy ones, where `ipsr` uses nearly all its 30 iterations, on cells smaller than the noise.
-
-Thin parts with few samples are reconstructed badly by both: more than half of the lost volume is in one of the 5 shapes, `daratech`, whose walls are thinner than two distances between its points. The median IoU is 91%.
-
-The benchmark also has 10 scans with outliers. `fused` leaves them out and reaches an IoU of 88%. `ipsr` uses all the points and reaches 21%.
-
-### Larger and noisier clouds
-The same comparison on the test set of PCPNet (Guerrero et al.): 19 shapes of 100,000 points, clean and with three levels of noise, and 16 of them with two uneven sampling densities. There are no true surfaces there, so the score is the share of normals on the correct side. On medium and high noise, `ipsr` was run with the depth that `fused` finds for each cloud (6 for nearly all the ones with medium noise, 5 with high noise) and `-fpw 2`:
-
-| Normals on the correct side | Clouds | `repsr ipsr` | `repsr fused` |
-|---|---|---|---|
-| Clean | 19 | 98.8% | 98.8% |
-| Low noise | 19 | 98.9% | 99.0% |
-| Uneven density, gradient | 16 | 98.9% | 98.9% |
-| Uneven density, stripes | 16 | 98.7% | 98.7% |
-| Medium noise | 19 | 96.1% | 96.8% |
-| High noise | 19 | 90.8% | 94.5% |
-
-| Mean per cloud | `repsr ipsr` | `repsr fused` |
-|---|---|---|
-| Time, clean | 56 s | 17 s |
-| Time, medium noise | 10 s | 4.7 s |
-| Time, high noise | 5.2 s | 3.4 s |
-| Peak memory, clean | 2.1 GB | 3.0 GB |
-| Peak memory, medium noise | 0.3 GB | 0.8 GB |
-
-- **Clean points, low noise and uneven density** are handled well. One shape (`column_head`) stays at 77 to 83% in these conditions; without it, `fused` is at 99.2% or more on every cloud. That shape is made of overlapping parts: about a fifth of its points are on an inner surface buried under the ornaments, and their true normals point into the solid.
-- **Noise**: the lower depth matters most, also for `ipsr`. With `fused`, 14 of the 19 clouds with medium noise and 10 of those with high noise reach 98%. The noise of this test set is Gaussian.
-- **The initial normals** hardly matter for `fused`: from random normals the means are within 0.4 points on clean, medium and high noise clouds and on the 20 scans.
-
-### `psr` and the C++ version
-On 5 clouds of 100,000 points, `repsr psr` took 1.6 to 2.4 times as long as the official PoissonRecon in Open3D, at depths 8 and 10.
+## The code
+| File | What is in it |
+|---|---|
+| [`fused.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/fused.py) | `repsr fused`: the loop of iPSR inside the solver |
+| [`ipsr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/ipsr.py) | `repsr ipsr`: the loop around the solver |
+| [`psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) | `repsr psr`: the Poisson solver, and the extraction of the surface |
+| [`utility.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/utility.py) | The initial normals, the noise, the outliers, and small functions for meshes |
+| [`_solver.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/_solver.py) | What the three commands share: their common options, reading the points, saving and plotting the results |
+| [`_cli.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/_cli.py) | The base class of the commands |
+| [`__main__.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/__main__.py) | The start of the program, which chooses the command |

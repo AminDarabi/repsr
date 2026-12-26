@@ -1,4 +1,4 @@
-{# The home page. Its text is repsr/home.md. #}
+{# The home page. Its text is docs/home.md. #}
 {% extends "frame.html.jinja2" %}
 {% block title %}repsr: surface reconstruction from point clouds without normals, in Python{% endblock %}
 {% block head %}
@@ -13,8 +13,7 @@
 {% endblock %}
 {% block content %}
     <main class="pdoc home">
-        {# This page is in docs/ itself, so the pictures are in images/. #}
-        {% set text = (all_modules["repsr"].source_file.parent / "home.md").read_text("utf8") %}
-        {{ text | replace("../docs/", "") | to_html | safe }}
+        {% set text = (all_modules["repsr"].source_file.parent.parent / "docs/home.md").read_text("utf8") %}
+        {{ text | to_html | safe }}
     </main>
 {% endblock %}

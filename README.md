@@ -16,7 +16,7 @@
 | [`repsr ipsr`](repsr/ipsr.py) | without normals | iPSR: it runs PSR in a loop and estimates the normals on the way |
 | [`repsr psr`](repsr/psr.py) | with normals | screened PSR, with the same discretization as the official C++ code |
 
-On clean points, `fused` gives about the same surface as `ipsr` in about a third of the time. See the [results](https://amindarabi.github.io/repsr/#results).
+On clean points, `fused` gives about the same surface as `ipsr` in about a third of the time. See the [results](https://amindarabi.github.io/repsr/#results) and the [technical report](https://amindarabi.github.io/repsr/report.html).
 
 ## Installation
 With Python 3.10 or later:
@@ -37,6 +37,8 @@ points = o3d.io.read_point_cloud("points.ply")
 meshes, normals = repsr.fused_iterative_reconstruction(points)
 o3d.io.write_triangle_mesh("mesh.ply", meshes[-1])
 ```
+
+The [guide](repsr/README.md) explains all the options, the method and the files of the code.
 
 To run the tests, clone the repository and run `python -m unittest discover -s tests` in it.
 

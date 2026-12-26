@@ -5,7 +5,7 @@
 # Fall 2024) and has been developed further since then.
 """Poisson surface reconstruction of point clouds, oriented or not.
 
-.. include:: guide.md
+.. include:: README.md
 """
 
 from .fused import fused_iterative_reconstruction
@@ -13,15 +13,15 @@ from .ipsr import iterative_poisson_reconstruction
 from .psr import poisson_reconstruction
 from .utility import calculate_triangle_centroids, initial_normal
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __author__ = "Amin Darabi"
 
 # in the order of the website
 __all__ = [
     "__version__",
+    "calculate_triangle_centroids",
     "fused_iterative_reconstruction",
+    "initial_normal",
     "iterative_poisson_reconstruction",
     "poisson_reconstruction",
-    "initial_normal",
-    "calculate_triangle_centroids",
 ]
