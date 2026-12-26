@@ -1,258 +1,107 @@
-![Alt text](https://github.com/AminDarabi/re_ipsr/blob/main/Sample.png)
+# repsr: surface reconstruction from point clouds without normals
 
-# What does this repository provide?
-**This repository contains a simple, hackable Python re-implementation of Poisson surface reconstruction (PSR), of iterative PSR (iPSR), and a modified version of iPSR (`fused`).**
+![Points of the Stanford Armadillo with random normals, and the surface which repsr fused reconstructs from them in 5 iterations](docs/images/point-cloud-to-mesh-without-normals.gif)
 
-Three reconstructions, each in one file you can read and change:
-- **PSR** (`repsr psr`, `repsr/psr.py`): screened Poisson surface reconstruction of points with normals. NumPy and SciPy only, with the same discretization as the official C++ code.
-- **iPSR** (`repsr ipsr`, `repsr/ipsr.py`): iterative PSR for points without normals. It runs the PSR above in a loop and estimates the normals on the way.
-- **Fused iPSR** (`repsr fused`, `repsr/fused.py`): a modified iPSR, with the loop inside the solver. In our tests: same quality on clean points and about 3 times faster, better on noisy points and with outliers. See [What is `fused`?](#what-is-fused)
+**`repsr` turns a point cloud into a mesh, also when the points have no normals.** It is a simple, hackable Python re-implementation of Poisson surface reconstruction (PSR) and iterative Poisson surface reconstruction (iPSR), with `fused`, a faster version of iPSR which also handles noise and outliers. There is nothing to compile, and no GPU or training is needed.
 
-There is nothing to compile: if you have Python and pip, you are ready to go.
+| Command | For points | What it is |
+|---|---|---|
+| [`repsr fused`](repsr/fused.py) | without normals | a modified iPSR, with the loop inside the solver. **Start with this one** |
+| [`repsr ipsr`](repsr/ipsr.py) | without normals | iPSR: it runs PSR in a loop and estimates the normals on the way |
+| [`repsr psr`](repsr/psr.py) | with normals | screened PSR, with the same discretization as the official C++ code |
 
-
-One extension is also implemented in this program:
-- Weighted normal updating which updates the normals at each iteration as
-$$n_i = \sum_{j \in m} \frac{a_jn_j}{dist(p_i, f_j)}$$ for associated
-faces $$f_j$$ and normals $$n_j$$, and distance dist($$p_i$$, $$f_j$$) from point $$p_i$$ to face
-$$f_j$$
-
-## Features
-- Iterative normal estimation
-- Multiple initialization methods for normals (including the visibility based one of iPSR)
-- Weighted normal updating
-- Meshes without cracks between octree cells of different sizes
-- Noisy points and outliers (`fused`): the octree is not finer than the noise, and points which are not on the surface are left out
-- Interactive visualization of reconstruction steps
-- Support for saving intermediate results
-
-## Requirements
-- Python 3.10 or later (3.13 and 3.14 tested)
-- NumPy
-- SciPy
-- Open3D 0.20 or later (files, point cloud and mesh types, and the final mesh of `--watertight`)
-- Vedo
-- tqdm
+Each one is in one Python file which you can read and change.
 
 ## Installation
-From the root of the repository, install the package and its dependencies with pip:
+With Python 3.10 or later:
 ```bash
-pip install .
+pip install git+https://github.com/AminDarabi/re_ipsr
 ```
-(use `pip install -e .` for an editable install while developing).
+To change the code, clone the repository and run `pip install -e .` in it.
 
-## Usage
-Installing the package provides the `repsr` command, with one sub-command per
-reconstruction:
+## Quick start
 ```bash
-repsr {fused,ipsr,psr} input_pointcloud.ply [options]
+repsr fused points.ply
 ```
-or, equivalently,
-```bash
-python -m repsr {fused,ipsr,psr} input_pointcloud.ply [options]
-```
-- `fused`: iPSR fused into the NumPy Poisson solver, for unoriented points; see below. This is the one to use
-- `ipsr`: iPSR around the pure NumPy / SciPy Poisson solver of `repsr/psr.py`, used as a black box, for unoriented points
-- `psr`: screened Poisson surface reconstruction of oriented points (the input file must have normals). They should point outward: if they point inward, `psr` turns them around and says so
+This saves the mesh in `out/mesh.ply`, and the points with their estimated normals in `out/normals.ply`. The input is a point cloud file which Open3D can read (`.ply`, `.pcd`, `.pts`, `.xyz` or `.xyzn`). Add `-p 5` to look at 5 of the iterations.
 
-The input is a point cloud file which Open3D can read (`.ply`, `.pcd`, `.pts`, `.xyz` or `.xyzn`). Points with coordinates which are not numbers are left out.
-
-`repsr <command> --help` lists the options of a command with their defaults,
-which are the defaults of the function the command runs.
-
-### Options of all the commands
-- `-o, --output`: Output directory (default: "out/")
-- `--depth`: Depth of the Poisson octree (default: 10; 8 for `psr`). As the official solver, the NumPy one stops refining where the samples are sparse, but its time and memory grow ~4x per depth actually reached: depth 9 is practical
-- `-pw, --point-weight`: Screening weight of the Poisson reconstruction (default: 10, as the original iPSR; 2 for `psr`)
-- `--scale`: Ratio between the reconstruction cube and the bounding box of the points (default: 1.1)
-- `--boundary`: What happens on the border of the reconstruction cube (default: `dirichlet`)
-  - `dirichlet`: the border is outside, as in the original iPSR. The mesh is always closed, and outliers do much less harm to `psr`
-  - `neumann`: the border is free, as in Open3D. The mesh is open where it reaches the border: for [open surfaces](#open-surfaces) which span the whole cloud, like a terrain, or for a room seen from inside
-- `--fewer-cells`: Keep fewer octree cells around the points at the finest depth. On a dense cloud of 100,000 points this saved about 20% of the time and 1 GB of memory. On sparse points `psr` gets a little less accurate (0.1 points of IoU on average on our scans, 0.4 at most)
-- `-p, --plot`: Number of iterations to plot (default: 0)
-
-### Options of `ipsr` and `fused`
-- `--init`: Method to estimate initial normals (default: `visibility`). From random normals, both commands end at about the same result, in more iterations; with `--boundary neumann`, half of the normals can end on the wrong side
-  - `random`: uniform on the sphere
-  - `estimate`: unoriented normals of the local planes (the normals of the input file, if any, are ignored); the one to use for [open surfaces](#open-surfaces)
-  - `heuristic`: towards the nearest of a few random points of the bounding box (locally consistent, not an orientation)
-  - `visibility`: the one of iPSR, the average direction towards the viewpoints (out of 26 around the points) which see the point, by hidden point removal; a point seen from none takes the normal of the nearest point which is seen. On large clouds, `fused` computes them for 20,000 points only (or a tenth of the points, if that is more), and the others take the normal of the nearest one
-- `--seed`: Seed of the `random` and `heuristic` initial normals (default: not reproducible). The `visibility` and `estimate` ones do not depend on it
-- `-i, --max-iter`: Maximum number of iterations (default: 30, as iPSR; 60 for `fused`, which nearly always stops much earlier)
-- `-k, --k-neighbors`: Number of neighbors to consider (default: 10)
-- `--threshold`: The iterations stop when the mean of the largest normal changes is below it (default: 0.175, as iPSR)
-- `--stop-fraction`: Which part of the normal changes, the largest ones, `--threshold` looks at (default: 0.001 for `ipsr`, as the original; 0.01 for `fused`). A larger one stops earlier. On our scans, 0.01 gives the same result as 0.001 in fewer iterations; 0.1 loses 0.6 points of IoU on average and 6 on the worst scan
-- `-fpw, --final-point-weight`: Screening weight of the final mesh only (default: the point weight; at most 2 for `fused` when it finds noise). For noisy points, a lower one than during the iterations gives a smoother and more accurate surface from the same normals, as in section 6.2 of the iPSR paper; on clean points it loses detail
-- `-s, --save-iters`: Save intermediate iteration meshes and normals
-- `-w, --weighted`: Use weighted normal updating
-
-#### Choosing `k`
-The default of 10 is a compromise. In our tests with `fused`:
-- **Clean points**: a smaller `k` keeps more detail, and a larger screening weight of the final mesh follows the points better. On our 15 clean scans, `-k 5 -fpw 40` gains 1.1 points of IoU on average, and `-k 20` loses 0.7. Do not use `-k 5 -fpw 40` on noisy points: on our 5 noisy scans it loses 3.6 points.
-- **Noisy points**: a larger `k` with the weighted update (`-k 20 -w`) does not help on average. What matters is the depth (see below).
-
-#### Noisy points
-In octree cells smaller than the noise, the surface follows the noise and its normals are wrong. So `fused` estimates the noise of the points first. When it finds some:
-- the cells of the iterations are at least 1.6 times as wide as the standard deviation of the noise;
-- the final mesh is one octree depth finer, with a screening weight of at most 2.
-
-The progress bar shows the depth and the noise. The estimate is one number for the whole cloud, and it can be wrong. Give the standard deviation yourself with `--noise` then:
-- `--noise 0` switches the limit off, for example when points on a regular grid (the centers of voxels) or a very thin wall are taken for a noisy layer;
-- half of the estimated value helps when parts of a thin shape are missing: walls which are only 3 to 4 times as thick as the noise can get lost in the large cells.
-
-`ipsr` does not do this. For noisy points, give it a lower depth, as the authors of iPSR recommend:
-```bash
-repsr ipsr noisy_scan.ply --depth 7 -fpw 2
-```
-
-#### Outliers
-`fused` leaves out the points which are not on the surface: those which are much farther from their neighbors than the other points, and are alone or fill a volume together with the ones around them. They get the normal of the nearest other point. The progress bar shows how many were left out. Outliers very close to the surface are not found, but they do little harm. A part which is sampled much more sparsely than the rest, and is noisy too, can be taken for outliers: if the progress bar shows outliers in a cloud which should have none, compare the result with that of `--keep-outliers`.
-
-### Options of `fused`
-- `--noise`: Standard deviation of the noise of the points, in their unit (default: estimated from the points; 0 for no limit on the depth)
-- `--keep-outliers`: Use all the points
-- `--watertight`: Reconstruct the final mesh with Open3D (the official PoissonRecon) from the final normals: about half the triangles, but the mesh can be open on the border of the cube and have edges with more than two triangles. Without it, the mesh is always closed, except with `--boundary neumann`
-
-#### Open surfaces
-By default every mesh is closed. This is right for an object, also when a part of it was not seen, but not for a surface which spans the whole cloud, like a terrain or a single wall: it becomes a closed slab with half of the normals on the wrong side. For these, use
-```bash
-repsr fused terrain.ply --boundary neumann --init estimate
-```
-`ipsr` has the same options. The default initial normals point towards where a point is seen from, and such a surface is seen from both sides, so they do not help there. Which side is "outside" is arbitrary for an open surface.
-
-On 28 open shapes which we generated, most of them noisy, these options put 97% of the normals on one side, and the defaults 92%. They are not better on every shape: a noisy open tube fell from 99% to 70%. If a result looks wrong, compare it with the default.
-
-### Example
-To reconstruct a point cloud with visualization and intermediate results:
-```bash
-repsr fused bunny.ply -i 20 -k 15 -p 5 -o results/ -s -w
-```
-
-### Pure Python Poisson reconstruction
-`repsr/psr.py` re-implements screened Poisson surface reconstruction with
-NumPy and SciPy only, following the discretisation of the official code
-(adaptive octree with density-dependent depth, quadratic B-spline normal field,
-hierarchical trilinear basis with depth-weighted screening, cascadic conjugate
-gradient solve, SciPy KD-tree for the sample density, surface extraction
-without cracks), to be checked against the official implementation:
+The same in Python, with points of the Stanford Bunny:
 ```python
-from repsr import poisson_reconstruction
-vertices, triangles, densities = poisson_reconstruction(points, normals, depth=8, point_weight=10)
+import open3d as o3d
+import repsr
+
+bunny = o3d.io.read_triangle_mesh(o3d.data.BunnyMesh().path)  # a download, once
+points = bunny.sample_points_uniformly(30_000)
+
+meshes, normals = repsr.fused_iterative_reconstruction(points)
+o3d.visualization.draw_geometries([meshes[-1].compute_vertex_normals()])
 ```
 
-## What is `fused`?
-iPSR repeats two steps: reconstruct the surface from the current normals with
-PSR, then update the normals from that surface. The original runs PSR as a
-black box, so every iteration rebuilds the octree, the density estimate and
-the linear systems, although only the normals change.
+## Options for difficult points
+The defaults are fine for most closed objects. If the result is not good, try these:
 
-`fused` is the same loop with these changes:
-1. **Build once.** Everything that depends only on the point positions is
-   built one time: samples, density, octree, the matrices of the linear
-   systems, and the matrices that give the right-hand side from the normals.
-   An iteration applies these matrices to the normals, solves starting from
-   the previous solution, extracts the surface and updates the normals.
-2. **Zero on the boundary.** As in the original iPSR, the indicator function
-   is zero on the boundary of the domain (Dirichlet). This fixes which side
-   is outside, so the loop also converges from random normals
-   (`--init random`). `repsr ipsr` does the same.
-3. **Noise and outliers.** The noise of the points limits the depth of the
-   iterations, and the points which are not on the surface are left out (see
-   [Noisy points](#noisy-points) and [Outliers](#outliers)).
+| Problem | Add to `repsr fused points.ply` |
+|---|---|
+| The surface is rough, because the noise was not found | `--noise 0.01`: the standard deviation of the noise, in the unit of your points |
+| Thin walls of noisy points are missing | `--noise` with half of the value which the progress bar shows |
+| The surface is open, like a terrain or a single wall | `--boundary neumann --init estimate` |
+| The points are very clean, and you want more detail | `-k 5 -fpw 40` |
 
-Both start from the visibility based normals of iPSR by default. On closed
-shapes `fused` does not need them: it ends at about the same result from
-random normals. But they save iterations, and give the same result at every
-run.
+All the options are explained in [Options, method and results](docs/index.md#options).
 
-The normal update is that of iPSR: every face adds its area-weighted normal
-to its k nearest samples. The loop stops when the average of the 0.1% largest
-normal changes is below 0.175 in iPSR and `ipsr`, and that of the 1% largest
-ones in `fused`: on noisy points a few normals keep changing for long, without
-an effect on the surface.
+## Results
+On clean points, `fused` gives about the same surface as `ipsr`, in about a third of the time:
 
-```python
-import open3d as o3d, repsr
-meshes, normals = repsr.fused_iterative_reconstruction(o3d.io.read_point_cloud("bunny.ply"))
-```
+![repsr ipsr and repsr fused side by side on the same 100,000 points: ipsr needs 71 seconds, fused 23 seconds](docs/images/ipsr-vs-fused.gif)
 
-### How it compares
-Both commands with their default options, on 20 scans of the reconstruction
-benchmark of Berger et al. (5 shapes; sparse, dense, noisy and multi-view
-stereo style scans; 1,200 to 29,000 points), on a laptop:
+It is also much more robust. Here are both with their default options:
 
-| Mean over the 20 scans | `repsr ipsr` | `repsr fused` |
-|---|---|---|
-| Volume overlap with the true shape (IoU) | 82.6% | 82.8% |
-| Normals on the correct side | 98.4% | 98.3% |
-| Time | 14 s | 1.5 s |
-| Peak memory | 343 MB | 382 MB |
+![Reconstruction of noisy points and of points with 10% outliers: rough or wrong with repsr ipsr, clean with repsr fused](docs/images/noisy-points-and-outliers.png)
 
-So `fused` gives the same result as iPSR on the 15 clean scans, and a better one
-on average on the 5 noisy scans (IoU 83.8% against 82.4%), with a little more
-memory. It is 2.5 to 6 times faster on the clean scans, and 13 to 22 times on
-the noisy ones, where `ipsr` uses nearly all its 30 iterations, on cells
-smaller than the noise.
+With the right options, `ipsr` is as good on this noise (here `--depth 6 -fpw 2`), but you have to find them yourself.
 
-Thin parts with few samples are reconstructed badly by both: more than half
-of the lost volume is in one of the 5 shapes, `daratech`, whose walls are
-thinner than two distances between its points. The median IoU is 91%.
-
-The benchmark also has 10 scans with outliers. `fused` leaves them out and
-reaches an IoU of 88%. `ipsr` uses all the points and reaches 21%.
-
-### On larger and noisier clouds
-The same comparison on the test set of PCPNet (Guerrero et al.): 19 shapes
-of 100,000 points, clean and with three levels of noise, and 16 of them with
-two uneven sampling densities. There are no true surfaces there, so the
-score is the share of normals on the correct side. On medium and high noise,
-`ipsr` was run with the depth that `fused` finds for each cloud (6 for nearly
-all the ones with medium noise, 5 with high noise) and `-fpw 2`:
-
-| Normals on the correct side | Clouds | `repsr ipsr` | `repsr fused` |
+| | Points | `repsr ipsr` | `repsr fused` |
 |---|---|---|---|
-| Clean | 19 | 98.8% | 98.8% |
-| Low noise | 19 | 98.9% | 99.0% |
-| Uneven density, gradient | 16 | 98.9% | 98.9% |
-| Uneven density, stripes | 16 | 98.7% | 98.7% |
-| Medium noise | 19 | 96.1% | 96.8% |
-| High noise | 19 | 90.8% | 94.5% |
+| Overlap with the true shape (IoU) | 20 scans, clean and noisy | 82.6% | **82.8%** |
+| | 10 scans with outliers | 21% | **88%** |
+| Normals on the correct side | 19 clouds, clean | 98.8% | 98.8% |
+| | 19 clouds, medium noise | 96.1% | **96.8%** |
+| | 19 clouds, high noise | 90.8% | **94.5%** |
+| Mean time on a laptop | 20 scans | 14 s | **1.5 s** |
+| | 19 clouds, clean | 56 s | **17 s** |
 
-| Mean per cloud | `repsr ipsr` | `repsr fused` |
-|---|---|---|
-| Time, clean | 56 s | 17 s |
-| Time, medium noise | 10 s | 4.7 s |
-| Time, high noise | 5.2 s | 3.4 s |
-| Peak memory, clean | 2.1 GB | 3.0 GB |
-| Peak memory, medium noise | 0.3 GB | 0.8 GB |
+The scans (1,200 to 29,000 points) are from the reconstruction benchmark of Berger et al. The clouds (100,000 points) are from the test set of PCPNet; on the noisy ones, `ipsr` got the depth which `fused` found. [More results](docs/index.md#results).
 
-- **Clean points, low noise and uneven density** are handled well. One shape
-  (`column_head`) stays at 77 to 83% in these conditions; without it, `fused`
-  is at 99.2% or more on every cloud. That shape is made of overlapping parts:
-  about a fifth of its points are on an inner surface buried under the
-  ornaments, and their true normals point into the solid.
-- **Noise**: the lower depth matters most, also for `ipsr`. With `fused`,
-  14 of the 19 clouds with medium noise and 10 of those with high noise reach
-  98%.
-- **The initial normals** hardly matter for `fused`: from random normals the
-  means are within 0.4 points on clean, medium and high noise clouds and on
-  the 20 scans.
+`repsr psr` takes about twice as long as the C++ version in Open3D, on clouds of 100,000 points.
 
-## Output
-The program generates in the output directory:
-- Final reconstructed mesh (`mesh.ply`)
-- Final estimated normals (`normals.ply`)
-- With `-s`, the mesh of every iteration (`mesh_i.ply`) and the normals it was reconstructed from (`normals_i.ply`)
+## How it works
+![Points of the Stanford Bunny with random normals, and the surface of every iteration of repsr ipsr](docs/images/ipsr-iterations.gif)
+
+iPSR repeats two steps: reconstruct a surface from the current normals with PSR, then take better normals from that surface. It works even from random normals, as here; by default, the commands start from a better guess.
+
+The original iPSR rebuilds everything in every iteration, although only the normals change. `fused` builds the octree and the linear systems once, and starts every solve from the previous solution. It also estimates the noise to choose the size of the octree cells, and leaves out the points which are not on the surface. [More about the method](docs/index.md#what-is-fused).
+
+## Limits
+- Thin walls with few points are reconstructed badly by both.
+- The noise is estimated well when it is Gaussian. For other noise, `--noise` may be needed.
+- A clean cloud of 100,000 points needs about 3 GB of memory with `fused`, and 2 GB with `ipsr`.
 
 ## Tests
-The tests reconstruct an analytic torus, whose surface and normals are
-known, with every solver, also with noise and outliers, and run the commands:
+The tests reconstruct an analytic torus, also with noise and outliers, and run the commands:
 ```bash
 python -m unittest discover -s tests
 ```
 
 ## Acknowledgment
-This program is developed Based on Iterative Poisson Surface Reconstruction by Fei Hou, Chiyu Wang, Wencheng Wang, Hong Qin, Chen Qian, Ying He in 2022 (https://lcs.ios.ac.cn/~houf/pages/ipsr/index.html).
+This project started as my course project in [Geometric Modeling and Shape Analysis (IFT6113)](https://www-labs.iro.umontreal.ca/~bmpix/teaching/6113), taught by Prof. [Mikhail Bessmeltsev](http://www-labs.iro.umontreal.ca/~bmpix/) at the Université de Montréal in Fall 2024, and I have developed it further since then. I really appreciate Mikhail for the awesome course and his great presentation. It helped me dive into the field and learn a lot!
 
-The Poisson solver follows the original implementation of Poisson surface
-reconstruction by Michael Kazhdan and et al. (http://www.cs.jhu.edu/~misha/Code/PoissonRecon/Version8.0/), which is also used, through Open3D, for the final mesh of `--watertight`.
+The code is an independent implementation of the methods of these papers:
+- **PSR:** Michael Kazhdan, Matthew Bolitho and Hugues Hoppe, *Poisson Surface Reconstruction*, 2006, and Michael Kazhdan and Hugues Hoppe, *Screened Poisson Surface Reconstruction*, 2013 ([project page](http://www.cs.jhu.edu/~misha/Code/PoissonRecon/Version8.0/), [code](https://github.com/mkazhdan/PoissonRecon))
+- **iPSR:** Fei Hou, Chiyu Wang, Wencheng Wang, Hong Qin, Chen Qian and Ying He, *Iterative Poisson Surface Reconstruction (iPSR) for Unoriented Points*, 2022 ([project page](https://lcs.ios.ac.cn/~houf/pages/ipsr/index.html), [code](https://github.com/houfei0801/ipsr))
+
+The Poisson solver follows the design of the official PoissonRecon, which is also used, through Open3D, for the final mesh of `--watertight`.
+
+The Bunny and the Armadillo are models of the [Stanford Computer Graphics Laboratory](https://graphics.stanford.edu/data/3Dscanrep/), and the points in the pictures were sampled by the authors of PCPNet (Guerrero et al.).
+
+## License
+[BSD 2-Clause](LICENSE)
