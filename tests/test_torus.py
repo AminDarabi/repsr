@@ -216,21 +216,39 @@ class TestTorus:
                           boundary="neumann", fewer_cells=True)
         assert [len(level.dep.keys) for level in problem.levels] == nodes[True]
 
-    @pytest.mark.parametrize(("function", "solver"), [
+    @pytest.mark.parametrize(("function", "solver", "more"), [
         (repsr.iterative_poisson_reconstruction,
-         "repsr.ipsr.poisson_reconstruction"),
-        (repsr.fused_iterative_reconstruction, "repsr.fused._Problem"),
+         "repsr.ipsr.poisson_reconstruction", {}),
+        (repsr.fused_iterative_reconstruction, "repsr.fused._Problem",
+         {"full_depth": 4, "samples_per_node": 2.0, "k_area": 12}),
     ])
-    def test_fewer_cells_reaches_the_solvers(
-        self, function: Reconstruction, solver: str, points: np.ndarray,
+    def test_options_reach_the_solvers(
+        self, function: Reconstruction, solver: str, more: dict[str, float],
+        points: np.ndarray,
     ) -> None:
-        """The two functions with a loop pass the option on."""
+        """The two functions with a loop pass them on."""
+        options = {"depth": 7, "point_weight": 4.0, "scale": 1.3,
+                   "boundary": "neumann", "fewer_cells": True, **more}
         with (
             mock.patch(solver, side_effect=InterruptedError) as called,
             pytest.raises(InterruptedError),
         ):
-            function(cloud(points), fewer_cells=True)
-        assert called.call_args.kwargs["fewer_cells"]
+            function(cloud(points), **options)
+        assert options.items() <= called.call_args.kwargs.items()
+
+    @both_functions
+    @pytest.mark.parametrize(("options", "updates"), [
+        ({"max_iter": 2, "threshold": 0.0}, 2), ({"threshold": 3.0}, 1)])
+    def test_end_of_the_loop(
+        self, function: Reconstruction, options: dict[str, float],
+        updates: int, points: np.ndarray,
+    ) -> None:
+        """After ``max_iter`` updates, or at the first one below ``threshold``.
+
+        A normal changes by 2 at most.
+        """
+        meshes, _ = function(cloud(points), depth=5, **options)
+        assert len(meshes) == updates + 1
 
     def test_densities(self) -> None:
         """They are the depth which fits the sampling.
@@ -821,6 +839,21 @@ class TestNormalUpdate:
                 cloud(points), max_iter=2, k_neighbors=k,
                 weighted=weighted)[1]
         np.testing.assert_allclose(normals[1], expected, atol=1e-4)
+
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_votes_in_the_fused_loop(self, *, weighted: bool) -> None:
+        """The loop updates the normals from its surface, with its options.
+
+        Every point is a sample of its own here.
+        """
+        points, k = torus(1000)[0], 3
+        meshes, normals = repsr.fused_iterative_reconstruction(
+            cloud(points), max_iter=1, k_neighbors=k, weighted=weighted)
+        surface = (np.asarray(meshes[0].vertices),
+                   np.asarray(meshes[0].triangles))
+        np.testing.assert_allclose(normals[1], _update_normals(
+            normals[0], surface, KDTree(points), k, weighted=weighted),
+            atol=1e-4)
 
     def test_a_mesh_without_faces_keeps_the_normals(self) -> None:
         """There is no vote: the points keep the normals they have."""
