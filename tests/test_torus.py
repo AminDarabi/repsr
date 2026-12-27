@@ -11,6 +11,7 @@ Run with ``pytest``, after ``pip install -e ".[test]"``.
 # the tests of pytest are plain assert statements
 # ruff: noqa: S101
 
+import tracemalloc
 from collections.abc import Callable
 from unittest import mock
 
@@ -27,6 +28,8 @@ from repsr.psr import (
     _Depth,
     _divergence,
     _encode,
+    _fewer_triangles,
+    _fill,
     _solve_depth,
     _surface,
 )
@@ -216,6 +219,27 @@ class TestTorus:
                           boundary="neumann", fewer_cells=True)
         assert [len(level.dep.keys) for level in problem.levels] == nodes[True]
 
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_one_matrix_in_memory(
+        self, boundary: Boundary, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """The matrix of a depth is written once, and never copied."""
+        depths = []
+
+        def measure(dep: _Depth, *args: object, **options: object) -> _Depth:
+            tracemalloc.start()
+            solution = _solve_depth(dep, *args, **options)
+            depths.append((len(dep.keys), tracemalloc.get_traced_memory()[1]))
+            tracemalloc.stop()
+            return solution
+
+        with mock.patch("repsr.psr._solve_depth", side_effect=measure):
+            repsr.poisson_reconstruction(points, truth, boundary=boundary)
+        nodes, peak = max(depths)   # the largest depth
+        # 27 entries per node: a value of 8 bytes, and a column of 4
+        matrix = 27 * (8 + 4) * nodes
+        assert peak < 2 * matrix
+
     @pytest.mark.parametrize(("function", "solver", "more"), [
         (repsr.iterative_poisson_reconstruction,
          "repsr.ipsr.poisson_reconstruction", {}),
@@ -296,15 +320,6 @@ class TestTorus:
             cloud(points), **options)[1] for _ in range(2))
         assert len(first) == len(second)
         np.testing.assert_allclose(first[-1], second[-1])
-
-    def test_fused_watertight(
-        self, points: np.ndarray, truth: np.ndarray,
-    ) -> None:
-        """The last mesh of Open3D is closed: two triangles at every edge."""
-        result = repsr.fused_iterative_reconstruction(
-            cloud(points), seed=0, watertight=True)
-        check(result, truth)
-        assert result[0][-1].is_edge_manifold(allow_boundary_edges=False)
 
     @both_functions
     def test_final_point_weight(
@@ -407,12 +422,14 @@ class TestTorus:
         """The same surface, from systems which are built once.
 
         Uneven sampling: several depths. Every point has its own cell at the
-        maximum depth (``psr`` adds the normals of the points of a cell).
+        maximum depth (``psr`` adds the normals of the points of a cell). With
+        all the triangles, as in the loop.
         """
         points, normals = uneven_torus(4000)
         vertices, triangles, _ = repsr.poisson_reconstruction(
             points, normals, depth=14, point_weight=10.0,
-            cg_tol=1e-10, cg_iters=1000, boundary=boundary)
+            cg_tol=1e-10, cg_iters=1000, boundary=boundary,
+            fewer_triangles=False)
         problem = systems(
             points, depth=14, point_weight=10.0, boundary=boundary)
         assert len(problem.count) == len(points)
@@ -682,7 +699,6 @@ class TestNoise:
         ({"final_point_weight": 4.0}, [(5, 10.0), (6, 4.0)]),
         ({"boundary": "neumann"}, [(5, 10.0), (6, 2.0)]),
         ({"noise": 0.0}, [(10, 10.0)]),
-        ({"watertight": True}, [(5, 10.0)]),
     ])
     def test_systems_of_noisy_points(
         self, options: dict[str, object], expected: list[tuple[int, float]],
@@ -693,13 +709,7 @@ class TestNoise:
         Those of the iterations, then those of the final mesh: one depth finer,
         and a weight of at most 2.
         """
-        with (
-            mock.patch("repsr.fused._Problem", wraps=_Problem) as problem,
-            mock.patch.object(
-                o3d.geometry.TriangleMesh, "create_from_point_cloud_poisson",
-                return_value=(o3d.geometry.TriangleMesh(), None),
-            ) as official,
-        ):
+        with mock.patch("repsr.fused._Problem", wraps=_Problem) as problem:
             repsr.fused_iterative_reconstruction(
                 cloud(noisy), max_iter=1, **options)
         built = [call.kwargs for call in problem.call_args_list]
@@ -708,10 +718,6 @@ class TestNoise:
         ] == expected
         assert {used["boundary"] for used in built} == {
             options.get("boundary", "dirichlet")}
-        assert [
-            (call.kwargs["depth"], call.kwargs["point_weight"])
-            for call in official.call_args_list
-        ] == ([(6, 2.0)] if "watertight" in options else [])
 
     def test_outliers_are_left_out(
         self, points: np.ndarray, truth: np.ndarray, stray: np.ndarray,
@@ -788,7 +794,50 @@ class TestSurface:
                 np.moveaxis(corners << (finest - d), -1, 0))]
             children = _decode(cells[split], 1 << d)[:, None] * 2 + _CORNERS
             cells = _encode(children, 2 << d).ravel()
-        check_closed(*_surface(leaves, values))
+        surface = _surface(leaves, values)
+        check_closed(*surface)
+        check_closed(*_fewer_triangles(*surface))
+
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_fewer_triangles(self, boundary: Boundary) -> None:
+        """The same surface with half of the triangles, without new holes."""
+        (vertices, triangles, _), (others, fewer, densities) = (
+            repsr.poisson_reconstruction(
+                *uneven_torus(1500), boundary=boundary, **options)
+            for options in ({"fewer_triangles": False}, {}))
+        assert len(fewer) / len(triangles) == pytest.approx(0.5, abs=0.02)
+        check_closed(others, fewer)
+        assert volume(others, fewer) == pytest.approx(
+            volume(vertices, triangles), abs=1e-3)
+        # no vertex is new, none is left over, and each one has its density
+        assert {*map(tuple, others)} < {*map(tuple, vertices)}
+        np.testing.assert_array_equal(
+            np.unique(fewer), np.arange(len(others)))
+        assert len(densities) == len(others)
+
+    def test_fewer_triangles_of_two_polygons(self) -> None:
+        """From the vertex nearest to the centre, or around the centre.
+
+        The second polygon has two sides in the face ``x = 0`` of its leaf: a
+        diagonal between them could also be one of the leaf behind this face.
+        """
+        one = np.array([[0, 0, 0.5], [1, 0, 0.7], [1, 1, 0.4], [0, 1, 0.65]])
+        two = np.array([[0, 0, 0.5], [0, 0.5, 1], [0.5, 1, 1],
+                        [0, 1, 0.5], [0, 0.5, 0], [0.5, 0, 0]])
+        u = np.arange(len(one) + len(two))
+        v = np.r_[1, 2, 3, 0, 5:10, 4]
+        vertices, triangles = _fewer_triangles(*_fill(
+            np.concatenate([one, two]), u, v, leaf=np.repeat([0, 1], [4, 6])))
+        np.testing.assert_allclose(vertices[len(u):], [two.mean(0)])
+        np.testing.assert_array_equal(triangles, [
+            [1, 2, 0], [2, 3, 0],
+            *([a, b, len(u)] for a, b in zip(u[4:], v[4:], strict=True))])
+
+    def test_fewer_triangles_of_no_surface(self) -> None:
+        """There is nothing to fill."""
+        empty = np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+        for before, after in zip(empty, _fewer_triangles(*empty), strict=True):
+            np.testing.assert_array_equal(before, after)
 
     def test_uneven_sampling(self) -> None:
         """The surface of ``psr``, with several depths."""
@@ -799,10 +848,17 @@ class TestSurface:
 
     @both_functions
     def test_uneven_sampling_in_a_loop(self, function: Reconstruction) -> None:
-        """The surfaces of the other functions, with several depths."""
+        """The surfaces of the other functions, with several depths.
+
+        Only the last one has fewer triangles: in the loop they all vote.
+        """
         points, _ = uneven_torus(1500)
-        for mesh in function(cloud(points), max_iter=2)[0]:
+        meshes, _ = function(cloud(points), max_iter=2)
+        for mesh in meshes:
             check_closed(mesh.vertices, mesh.triangles)
+        first, second, last = (len(mesh.triangles) for mesh in meshes)
+        assert first / second == pytest.approx(1, abs=0.1)
+        assert last / second == pytest.approx(0.5, abs=0.05)
 
 
 class TestNormalUpdate:
@@ -912,15 +968,20 @@ class TestRightHandSide:
     def test_of_a_constant(self, depth: int, *, refine: bool) -> None:
         """Summed over the nodes, ``<grad phi, V>`` is ``<grad 1, V> = 0``.
 
-        Also with cells on the border of the domain.
+        Also with cells on the border of the domain. Only at some of the
+        nodes, the values are the same.
         """
         res = 1 << depth
         cells = res // 2 if refine else res
         keys = _encode(_decode(np.arange(cells ** 3), cells), res + 1)
         field = np.random.default_rng(0).normal(size=(len(keys), 3))
-        values = _divergence(keys, field, res, refine=refine)[1]
+        nodes, values = _divergence(keys, field, res, refine=refine)
         assert not np.allclose(values, 0, atol=1e-3)
         assert values.sum() == pytest.approx(0, abs=1e-10)
+        some = nodes[::3]
+        kept, same = _divergence(keys, field, res, refine=refine, nodes=some)
+        np.testing.assert_array_equal(kept, some)
+        np.testing.assert_allclose(same, values[::3], atol=1e-12)
 
     def test_on_the_active_nodes(self) -> None:
         """The same as with complete depths.

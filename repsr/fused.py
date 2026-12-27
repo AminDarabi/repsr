@@ -64,6 +64,7 @@ from repsr.psr import (
     _encode,
     _evaluate,
     _extract,
+    _fewer_triangles,
     _gather,
     _leaves,
     _lookup,
@@ -629,17 +630,6 @@ def _limit_depth(
     return noise, depth, final_depth
 
 
-def _official_reconstruction(
-    x: np.ndarray, normals: np.ndarray, depth: int, scale: float,
-    point_weight: float,
-) -> o3d.geometry.TriangleMesh:
-    """Reconstruction of Open3D, which is the one of PoissonRecon."""
-    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(x))
-    cloud.normals = o3d.utility.Vector3dVector(normals)
-    return o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        cloud, depth=depth, scale=scale, point_weight=point_weight)[0]
-
-
 # every option of the method is a parameter, given by its name
 def fused_iterative_reconstruction(  # noqa: PLR0913
     points: o3d.geometry.PointCloud,
@@ -657,7 +647,6 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
     seed: int | None = None,
     noise: float | None = None,
     keep_outliers: bool = False,
-    watertight: bool = False,
     full_depth: int = 5,
     samples_per_node: float = 1.5,
     k_area: int = 16,
@@ -724,12 +713,6 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         Use all the points, by default False: the ones which are not on the
         surface (:func:`repsr.utility.find_outliers`) are left out, and take
         the normal of the nearest other point
-    watertight : bool, optional
-        Reconstruct the last mesh with Open3D (the official PoissonRecon)
-        from the final normals and the points which are not outliers, by
-        default False: about half the triangles, but the mesh can be open on
-        the border of the domain and have edges with more than two triangles
-        (without it, the mesh is always closed with the "dirichlet" boundary)
     full_depth, samples_per_node, k_area, cg_tol, cg_iters : optional
         Parameters of :func:`repsr.psr.poisson_reconstruction`
     stop_fraction : float, optional
@@ -744,7 +727,8 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
     -------
     tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]
         The mesh of every iteration (the last one is reconstructed with the
-        final normals) and the normals of the input points used for it
+        final normals, with about half as many triangles) and the normals of
+        the input points used for it
 
     """
     if not 0 < stop_fraction <= 1:
@@ -793,8 +777,7 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
             break
 
     # final reconstruction with the final normals (iPSR, Algorithm 1)
-    if not watertight and \
-            (final_point_weight, final_depth) != (point_weight, depth):
+    if (final_point_weight, final_depth) != (point_weight, depth):
         # the systems of another screening or depth
         normals = normals[problem.group]
         problem = None   # the systems of the iterations are freed first
@@ -803,17 +786,12 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         first = np.zeros(len(problem.samples), dtype=np.int64)
         first[problem.group] = np.arange(len(x))
         normals = normals[first]
-    vertices, triangles = problem.reconstruct(normals, cg_tol, cg_iters)
+    vertices, triangles = _fewer_triangles(
+        *problem.reconstruct(normals, cg_tol, cg_iters))
     if problem.inside_out():
         normals, triangles = -normals, triangles[:, ::-1]
-    mesh = problem.mesh(vertices, triangles)
-    normals = normals[problem.group]
-    normals_out.append(normals[used])
-    if watertight:   # the same normals, the official reconstruction
-        problem = None   # the systems are freed first
-        mesh = _official_reconstruction(
-            x, normals, final_depth, scale, final_point_weight)
-    meshes.append(mesh)
+    meshes.append(problem.mesh(vertices, triangles))
+    normals_out.append(normals[problem.group][used])
     return meshes, normals_out
 
 
@@ -839,12 +817,4 @@ class Fused(IPSR):
             action="store_true", default=cls.default("keep_outliers"),
             help="Use all the points; by default, the ones which are far "
             "from the others and not on a surface are left out",
-        )
-        parser.add_argument(
-            "--watertight",
-            action="store_true", default=cls.default("watertight"),
-            help="Reconstruct the final mesh with Open3D (the official "
-            "PoissonRecon) from the final normals: half the triangles, but "
-            "it can be open (the default mesh is closed, except with "
-            "--boundary neumann)",
         )

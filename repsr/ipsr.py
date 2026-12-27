@@ -119,9 +119,9 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     -------
     tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]
         The mesh of every iteration and the normals it was reconstructed
-        from; the last mesh is reconstructed with the final normals and
-        oriented outward (with the "neumann" boundary, the solver leaves the
-        global sign of the normals free)
+        from; the last mesh is reconstructed with the final normals, with
+        about half as many triangles, and oriented outward (with the "neumann"
+        boundary, the solver leaves the global sign of the normals free)
 
     """
     if not 0 < stop_fraction <= 1:
@@ -136,12 +136,13 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     epsilon = 1e-6 * scale * np.ptp(positions, axis=0).max()
 
     def reconstruct(
-        normals: np.ndarray, weight: float = point_weight,
+        normals: np.ndarray, weight: float = point_weight, *,
+        last: bool = False,
     ) -> o3d.geometry.TriangleMesh:
         vertices, triangles, _ = poisson_reconstruction(
             positions, normals, depth=depth, point_weight=weight,
             scale=scale, boundary=boundary, densities=False,
-            fewer_cells=fewer_cells,
+            fewer_cells=fewer_cells, fewer_triangles=last,
         )
         return o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(vertices),
@@ -210,6 +211,7 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     mesh = reconstruct(
         current,
         point_weight if final_point_weight is None else final_point_weight,
+        last=True,
     )
     if signed_volume(mesh.vertices, mesh.triangles) < 0:
         # inside out: Neumann does not fix the global sign of the normals

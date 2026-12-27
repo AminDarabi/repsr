@@ -46,10 +46,10 @@ of each depth; the B-spline operations are separable, one axis at a time.
 
 Known differences from the C++ code: the density comes from k-NN instead of
 a splatted kernel density, linear systems are solved by conjugate gradients
-instead of Gauss-Seidel, the active nodes are those within two cells of the
-samples, the polygons of the surface in every leaf are filled with triangles
-around their centre (about 2x more triangles), and the boundary condition is
-Dirichlet by default (as iPSR; Neumann in PoissonRecon and Open3D).
+instead of Gauss-Seidel, on the whole matrix of a depth (the C++ code keeps a
+few slices of it in memory), the active nodes are those within two cells of
+the samples, and the boundary condition is Dirichlet by default (as iPSR;
+Neumann in PoissonRecon and Open3D).
 
 Example:
 -------
@@ -175,6 +175,7 @@ def _merge(keys: np.ndarray, vals: np.ndarray) -> _Sparse:
 def _convolve(  # noqa: PLR0913
     keys: np.ndarray, vals: np.ndarray, m: int, axis: int, *,
     shifts: np.ndarray, weights: np.ndarray, size: int, refine: bool = False,
+    total: bool = False, nodes: np.ndarray | None = None,
 ) -> _Sparse:
     """One axis of a separable convolution of sparse data on the grid ``m^3``.
 
@@ -183,7 +184,8 @@ def _convolve(  # noqa: PLR0913
     the points outside ``[0, size)`` are dropped. The nodes (``size == m``)
     are moved to the border instead: the hats of the border nodes continue
     outside the domain as constants, where the splines of the border cells
-    reach.
+    reach. The components of a value are summed when ``total``, and only the
+    values at ``nodes`` (sorted keys) are kept when they are given.
     """
     stride = m ** (2 - axis)
     coord = keys // stride % m
@@ -194,9 +196,12 @@ def _convolve(  # noqa: PLR0913
         to = coord + shift
         if size == m:
             to = np.clip(to, 0, m - 1)
+        moved = keys + (to - coord) * stride
         ok = (to >= 0) & (to < size)
-        out_keys.append(keys[ok] + (to - coord)[ok] * stride)
-        out_vals.append(vals[ok] * weight)
+        if nodes is not None:
+            ok &= _lookup(nodes, moved) >= 0
+        out_keys.append(moved[ok])
+        out_vals.append(vals[ok] @ weight if total else vals[ok] * weight)
     return _merge(np.concatenate(out_keys), np.concatenate(out_vals))
 
 
@@ -221,25 +226,28 @@ def _splat(x: np.ndarray, v: np.ndarray, depth: int) -> _Sparse:
 
 def _divergence(
     keys: np.ndarray, field: np.ndarray, res: int, *, refine: bool = False,
+    nodes: np.ndarray | None = None,
 ) -> _Sparse:
     """Project a quadratic B-spline field on the gradients of the hats.
 
     ``field``: its coefficients on the cells ``keys`` of the grid ``res``, or
     of the grid ``res / 2`` when ``refine``. The hat functions are the ones of
-    the grid ``res``: returns the node keys and ``<grad phi_m, V>``. Separable:
+    the grid ``res``: returns the node keys and ``<grad phi_m, V>``, only for
+    ``nodes`` (sorted keys) when they are given. Separable:
     ``(G x M x M) V_x + (M x G x M) V_y + (M x M x G) V_z``.
     """
     cells, mass, grad = _HAT_QUADRATIC
     shifts = -cells
     if refine:
         shifts, mass, grad = np.arange(-2, 5), _refined(mass), _refined(grad)
-    for axis in range(3):
+    for axis, last in enumerate((False, False, True)):
         weights = np.where(np.arange(3) == axis, grad[:, None],
                            mass[:, None] / res)
         keys, field = _convolve(
             keys, field, res + 1, axis, shifts=shifts, weights=weights,
-            size=res + 1, refine=refine)
-    return keys, field.sum(1)
+            size=res + 1, refine=refine, total=last,
+            nodes=nodes if last else None)
+    return keys, field
 
 
 def _restrict(keys: np.ndarray, vals: np.ndarray, res: int) -> _Sparse:
@@ -375,10 +383,11 @@ def _solve_depth(  # noqa: PLR0913
     active = -np.ones(len(ring), dtype=np.int32)
     active[in_ring] = np.arange(n)
 
-    # Stiffness matrix (built row by row: at most 27 entries per row, so the
-    # CSR arrays need no sorting) and the coarser solution's gradient term.
-    # Only the nodes on the domain boundary miss neighbours or have other
-    # stencil values.
+    # A row of the matrix has 27 entries, for a node and its neighbours. The
+    # matrix is most of the memory: it is written once, in the arrays of the
+    # CSR matrix, and never copied. First the stiffness, with the gradient
+    # term of the coarser solution; only the nodes on the domain boundary miss
+    # neighbours or have other stencil values.
     cols = np.empty((n, len(_OFFSETS)), dtype=np.int32)
     vals = np.empty((n, len(_OFFSETS)))
     rhs = np.zeros(n)
@@ -388,48 +397,49 @@ def _solve_depth(  # noqa: PLR0913
             # The ring holds whole z-runs: one lookup for the three offsets
             # (dx, dy, -1 / 0 / 1), whose keys are consecutive.
             middle = _lookup(ring, keys + _encode(offset, res + 1) + 1)
+        neighbour = middle + offset[2]
         k = np.full(n, _stiffness(np.ones((1, 3)), offset, res)[0])
         k[edge] = _stiffness(nodes[edge], offset, res)
-        nb = nodes[edge] + offset
-        k[edge[np.any((nb < 0) | (nb > res), axis=1)]] = 0
-        nb_ring = np.where(k != 0, middle + offset[2], 0)
-        rhs -= k * chi_ring[nb_ring]
-        cols[:, o] = np.where(k != 0, active[nb_ring], -1)
-        vals[:, o] = k
-    stored = cols >= 0
-    matrix = sps.csr_matrix(
-        (vals[stored], cols[stored],
-         np.concatenate([[0], np.cumsum(stored.sum(1))])), shape=(n, n))
+        moved = nodes[edge] + offset
+        outside = edge[np.any((moved < 0) | (moved > res), axis=1)]
+        neighbour[outside] = k[outside] = 0   # none: any node, times zero
+        rhs -= k * chi_ring[neighbour]
+        cols[:, o], vals[:, o] = active[neighbour], k
 
     # Divergence of the normal field <grad phi_n, V> (given on the nodes).
     idx = _lookup(keys, divergence[0])
     rhs += np.bincount(idx[idx >= 0], divergence[1][idx >= 0], minlength=n)
 
-    # Screening matrix and screening targets.
+    # Screening targets, and the screening matrix: its entries are between the
+    # corners of a cell, which are neighbours.
     corners, values = _basis(points, res)
     idx = _lookup(keys, corners)
     # a check of this code, not of the input: it always holds
     covered = np.all(idx >= 0)
     assert covered, "samples not covered by the active nodes"  # noqa: S101
-    screening = sps.coo_matrix((
-        (weights[:, None, None] * values[:, :, None] * values[:, None, :]
-         ).ravel(),
-        (np.repeat(idx, 8, axis=1).ravel(), np.tile(idx, (1, 8)).ravel())),
-        shape=(n, n))
     chi = 0.0 if coarser is None else coarser.evaluate(points)
     target = (weights * (0.5 - chi))[:, None] * values
     rhs += np.bincount(idx.ravel(), target.ravel(), minlength=n)
+    for i, corner in enumerate(_CORNERS):
+        for j, other in enumerate(_CORNERS):
+            o = _encode(other - corner + 1, 3)   # the place in _OFFSETS
+            np.add.at(vals[:, o], idx[:, i],
+                      weights * values[:, i] * values[:, j])
 
-    matrix = matrix + screening.tocsr()
-    free = np.arange(n)
-    if boundary == "dirichlet":   # zero at the nodes on the domain boundary
-        free = np.delete(free, edge)
-        matrix = matrix[free][:, free]
-    if len(free):
-        diag = matrix.diagonal()
-        precond = sps.diags(1.0 / np.where(diag > 0, diag, 1.0))
-        dep.coeffs[free], _ = cg(matrix, rhs[free], rtol=cg_tol,
-                                 maxiter=cg_iters, M=precond)
+    # The entries without an active neighbour stay in the matrix, as zeros.
+    vals *= cols >= 0
+    np.maximum(cols, 0, out=cols)
+    if boundary == "dirichlet":
+        # Zero at the nodes on the domain boundary: the conjugate gradients
+        # start from zeros, and with rows of zeros these stay.
+        vals[edge] = rhs[edge] = 0
+    matrix = sps.csr_matrix((
+        vals.ravel(), cols.ravel(),
+        np.arange(0, vals.size + 1, len(_OFFSETS))), shape=(n, n))
+    diag = vals[:, len(_OFFSETS) // 2]   # the offset (0, 0, 0)
+    precond = sps.diags(1.0 / np.where(diag > 0, diag, 1.0))
+    dep.coeffs, _ = cg(
+        matrix, rhs, rtol=cg_tol, maxiter=cg_iters, M=precond)
     total = _Depth(dep.depth, ring)
     total.coeffs = chi_ring
     total.coeffs[in_ring] += dep.coeffs
@@ -563,8 +573,8 @@ def _fill(
     """Fill the closed loops formed, in every leaf, by segments.
 
     The segments go from the vertices ``u`` to ``v``. A loop is filled with
-    triangles around its centre, a new vertex. Returns all the vertices, and
-    the triangles.
+    triangles around its centre, a new vertex. Returns all the vertices, the
+    new ones at the end, and the triangles ``(u, v, centre)``.
     """
     # a segment is followed by the one of the leaf which starts at its end
     n = len(leaf)
@@ -586,6 +596,37 @@ def _fill(
     number = len(vertices) + np.cumsum(kept) - 1
     return np.concatenate([vertices, centre]), \
         np.stack([u, v, number[loop]], 1)[kept[loop]]
+
+
+def _fewer_triangles(
+    vertices: np.ndarray, triangles: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fill the loops of :func:`_fill` with about half as many triangles.
+
+    From the vertex of a loop which is the nearest to its centre, and not
+    around the centre. Except where a diagonal of the loop would lie in a face
+    of the leaf: the leaf on the other side of it could have the same diagonal,
+    and this edge would have four triangles.
+    """
+    u, v, centre = triangles.T
+    first = centre.min(initial=len(vertices))   # the centres are at the end
+    loop = centre - first
+    order = np.lexsort((
+        np.linalg.norm(vertices[u] - vertices[centre], axis=1), loop))
+    nearest = order[np.flatnonzero(np.diff(loop[order], prepend=-1))]
+    start, second = u[nearest][loop], v[nearest][loop]
+
+    # a triangle for every segment which does not touch the start; the
+    # diagonals are the sides of these triangles which are not in the loop
+    kept = (u != start) & (v != start)
+    flat = kept & (u != second) & np.any(
+        vertices[u] == vertices[start], axis=1)
+    around = np.zeros(len(vertices) - first, dtype=bool)
+    around[loop[flat]] = True
+    number = first + np.cumsum(around) - 1
+    third = np.where(around[loop], number[loop], start)
+    return np.concatenate([vertices[:first], vertices[first:][around]]), \
+        np.stack([u, v, third], 1)[kept | around[loop]]
 
 
 def _leaves(
@@ -710,11 +751,9 @@ def _right_hand_side(
             keep = _lookup(feed[d], field[0]) >= 0
             field = field[0][keep], field[1][keep]
         field = _encode(_decode(field[0], r // 2 + 1), r + 1), field[1]
-        part = _divergence(*field, r, refine=True)
-        keep = _lookup(nodes[d], part[0]) >= 0
-        divergence[d] = _merge(
-            np.concatenate([divergence[d][0], part[0][keep]]),
-            np.concatenate([divergence[d][1], part[1][keep]]))
+        part = _divergence(*field, r, refine=True, nodes=nodes[d])
+        divergence[d] = _merge(np.concatenate([divergence[d][0], part[0]]),
+                               np.concatenate([divergence[d][1], part[1]]))
         if d < finest:
             for axis in range(3):
                 field = _convolve(*field, r + 1, axis, shifts=shifts,
@@ -740,6 +779,7 @@ def poisson_reconstruction(  # noqa: PLR0913
     boundary: Boundary = "dirichlet",
     densities: bool = True,
     fewer_cells: bool = False,
+    fewer_triangles: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Screened Poisson surface reconstruction of an oriented point cloud.
 
@@ -784,6 +824,10 @@ def poisson_reconstruction(  # noqa: PLR0913
         depth (which has most of the cells), by default False (two, as at the
         other depths): less time and memory where the samples are dense, a
         little less accurate where they are sparse
+    fewer_triangles : bool, optional
+        Fill the polygons of the surface from one of their vertices, by default
+        True. False fills them around their centre, with about twice as many
+        triangles: for the loop of iPSR, where every triangle votes
 
     Returns
     -------
@@ -815,10 +859,8 @@ def poisson_reconstruction(  # noqa: PLR0913
     # Area of each sample from its k nearest neighbours (sampling density).
     tree = cKDTree(x)
     k = min(k_area, len(x) - 1)
-    if k > 0:
-        area = np.pi * tree.query(x, k + 1, workers=-1)[0][:, -1] ** 2 / k
-    else:
-        area = np.ones(len(x))
+    area = np.pi * tree.query(x, k + 1, workers=-1)[0][:, -1] ** 2 / k \
+        if k > 0 else np.ones(len(x))
     tiny = 1e-12   # shorter vectors have no direction
     unit = normals / np.maximum(
         np.linalg.norm(normals, axis=1, keepdims=True), tiny)
@@ -869,6 +911,8 @@ def poisson_reconstruction(  # noqa: PLR0913
     iso = np.average(_evaluate(solved, samples), weights=count)
     vertices, triangles = _extract(totals, _leaves(
         [total.keys for total in totals], regions, full_depth), iso)
+    if fewer_triangles:
+        vertices, triangles = _fewer_triangles(vertices, triangles)
     if not densities:
         return vertices * size + origin, triangles, None
     k = max(k, 1)

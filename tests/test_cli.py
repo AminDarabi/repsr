@@ -49,7 +49,7 @@ DEFAULTS = {
     "ipsr": (IPSR, {**COMMON, **ITERATIONS}),
     "fused": (Fused, {
         **COMMON, **ITERATIONS, "max_iter": 60, "stop_fraction": 0.01,
-        "watertight": False, "noise": None, "keep_outliers": False}),
+        "noise": None, "keep_outliers": False}),
 }
 
 USAGE_ERROR = 2   # the exit code of argparse
@@ -165,17 +165,15 @@ class TestParser:
             "cloud.ply", "-o", "results", "--init", "random", "--seed",
             "3", "-i", "5", "-k", "20", "--threshold", "0.05", "--depth", "8",
             "-pw", "2", "-fpw", "0.5", "--scale", "1.2", "-w", "-s",
-            "-p", "4",
-            "--boundary", "neumann", "--watertight",
+            "-p", "4", "--boundary", "neumann",
             "--stop-fraction", "0.05", "--fewer-cells", "--noise", "0.1",
             "--keep-outliers"])
         assert Fused.keywords(args) == {
             "init_method": "random", "seed": 3, "max_iter": 5,
             "k_neighbors": 20, "threshold": 0.05, "depth": 8,
             "point_weight": 2.0, "final_point_weight": 0.5, "scale": 1.2,
-            "weighted": True, "boundary": "neumann", "watertight": True,
-            "stop_fraction": 0.05, "fewer_cells": True, "noise": 0.1,
-            "keep_outliers": True}
+            "weighted": True, "boundary": "neumann", "stop_fraction": 0.05,
+            "fewer_cells": True, "noise": 0.1, "keep_outliers": True}
         assert (args.output, args.save_iters, args.plot) == (
             "results", True, 4)
 

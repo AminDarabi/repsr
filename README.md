@@ -49,8 +49,4 @@ The code contains an independent implementation of the methods of these papers:
 - **PSR:** Michael Kazhdan, Matthew Bolitho and Hugues Hoppe, *Poisson Surface Reconstruction*, 2006, and Michael Kazhdan and Hugues Hoppe, *Screened Poisson Surface Reconstruction*, 2013 ([project page](http://www.cs.jhu.edu/~misha/Code/PoissonRecon/Version8.0/), [code](https://github.com/mkazhdan/PoissonRecon))
 - **iPSR:** Fei Hou, Chiyu Wang, Wencheng Wang, Hong Qin, Chen Qian and Ying He, *Iterative Poisson Surface Reconstruction (iPSR) for Unoriented Points*, 2022 ([project page](https://lcs.ios.ac.cn/~houf/pages/ipsr/index.html), [code](https://github.com/houfei0801/ipsr))
 
-`fused` is my own extension of iPSR.
-
-The Poisson solver follows the design of the official PoissonRecon, which is also used, through Open3D, for the final mesh of `--watertight`.
-
 The Armadillo is a model of the [Stanford Computer Graphics Laboratory](https://graphics.stanford.edu/data/3Dscanrep/), and its points were sampled by the authors of PCPNet (Guerrero et al.).

@@ -57,11 +57,11 @@ Its authors report 5 to 30 iterations, even from random normals [3].
 [`psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) implements screened PSR with NumPy and SciPy, without compiled code of its own. It follows the discretization of the official code: an octree whose depth depends on the density of the points, a normal field of quadratic B-splines, trilinear functions at every depth, screening weighted by depth, and a solution from coarse to fine. Some parts are different:
 
 - The density comes from the 16 nearest neighbors of every point.
-- The linear systems are solved with conjugate gradients.
+- The linear systems are solved with conjugate gradients, which need the whole matrix of a depth in memory. The official code keeps only a few slices of it.
 - The octree keeps the cells within two cells of a point.
 - The default border condition is Dirichlet: $\chi$ is 0 on the border of the box around the points. So the outside is always outside, and the mesh is closed. With the Neumann condition, turning all the normals around gives the same energy, and whole regions can settle on the wrong side.
 
-The surface is extracted on the leaves of the octree. Where cells of different sizes meet, both sides use the same vertices, as in [4], so the mesh has no cracks. It has about twice as many triangles as the one of the official code.
+The surface is extracted on the leaves of the octree. Where cells of different sizes meet, both sides use the same vertices, as in [4], so the mesh has no cracks. In the loop of iPSR, every polygon is filled with triangles around its center, because every triangle votes for the new normals. The final mesh has half as many triangles, about as many as the one of the official code.
 
 [`ipsr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/ipsr.py) runs this solver in a loop, as a black box, with the update of the normals and the default parameters of iPSR. It is the baseline of this report.
 

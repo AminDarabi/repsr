@@ -11,7 +11,7 @@ or, equivalently, `python -m repsr {fused,ipsr,psr} points.ply [options]`. `reps
 The program saves in the output directory:
 - the final mesh (`mesh.ply`)
 - the points with their final normals (`normals.ply`)
-- with `-s`, the mesh of every iteration (`mesh_i.ply`) and the normals it was reconstructed from (`normals_i.ply`)
+- with `-s`, the mesh of every iteration (`mesh_i.ply`) and the normals it was reconstructed from (`normals_i.ply`). These meshes have about twice as many triangles as the final one, because every triangle votes for the new normals
 
 For example, with a plot of 5 iterations and all the intermediate results:
 ```bash
@@ -26,7 +26,7 @@ repsr fused points.ply -k 15 -p 5 -o results/ -s
 - `--boundary`: What happens on the border of the reconstruction cube (default: `dirichlet`)
   - `dirichlet`: the border is outside, as in the original iPSR. The mesh is always closed, and outliers do much less harm to `psr`
   - `neumann`: the border is free, as in Open3D. The mesh is open where it reaches the border: for [open surfaces](#open-surfaces) which span the whole cloud, like a terrain, or for a room seen from inside
-- `--fewer-cells`: Keep fewer octree cells around the points at the finest depth. On a dense cloud of 100,000 points this saved about 20% of the time and 1 GB of memory. On sparse points `psr` gets a little less accurate (0.1 points of IoU on average on our scans, 0.4 at most)
+- `--fewer-cells`: Keep fewer octree cells around the points at the finest depth. On a dense cloud of 100,000 points this saved a quarter to a third of the time and of the memory. On sparse points `psr` gets a little less accurate (0.1 points of IoU on average on our scans, 0.4 at most)
 - `-p, --plot`: Number of iterations to plot (default: 0)
 
 `psr` needs normals in the input file. They should point outward: if they point inward, `psr` turns them around and says so.
@@ -53,7 +53,6 @@ repsr fused points.ply -k 15 -p 5 -o results/ -s
 ### Options of `fused`
 - `--noise`: Standard deviation of the noise of the points, in their unit (default: estimated from the points; 0 for no limit on the depth)
 - `--keep-outliers`: Use all the points
-- `--watertight`: Reconstruct the final mesh with Open3D (the official PoissonRecon) from the final normals: about half the triangles, but the mesh can be open on the border of the cube and have edges with more than two triangles. Without it, the mesh is always closed, except with `--boundary neumann`
 
 ## Noisy points
 In octree cells smaller than the noise, the surface follows the noise and its normals are wrong. So `fused` estimates the noise of the points first. When it finds some:
