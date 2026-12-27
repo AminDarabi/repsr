@@ -70,7 +70,7 @@ from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
 
 from repsr._solver import _SolverCLI
-from repsr.utility import normals_point_inward
+from repsr.utility import Boundary, normals_point_inward
 
 # corner c of a cell sits at offset ((c >> 0) & 1, (c >> 1) & 1, (c >> 2) & 1)
 _CORNERS = np.array([[(c >> a) & 1 for a in range(3)] for c in range(8)])
@@ -355,7 +355,7 @@ def _stiffness(nodes: np.ndarray, offset: np.ndarray, res: int) -> np.ndarray:
 def _solve_depth(  # noqa: PLR0913
     dep: _Depth, coarser: _Depth | None, points: np.ndarray,
     weights: np.ndarray, divergence: _Sparse, *, cg_tol: float, cg_iters: int,
-    boundary: str,
+    boundary: Boundary,
 ) -> _Depth:
     """Solve for the coefficients of ``dep``.
 
@@ -737,7 +737,7 @@ def poisson_reconstruction(  # noqa: PLR0913
     k_area: int = 16,
     cg_tol: float = 1e-3,
     cg_iters: int = 100,
-    boundary: str = "dirichlet",
+    boundary: Boundary = "dirichlet",
     densities: bool = True,
     fewer_cells: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -769,7 +769,7 @@ def poisson_reconstruction(  # noqa: PLR0913
         Relative tolerance and maximum iterations of the conjugate gradient
         solve of every depth (PoissonRecon also solves approximately, with 8
         Gauss-Seidel sweeps per depth)
-    boundary : str, optional
+    boundary : {"dirichlet", "neumann"}, optional
         Boundary condition of the indicator function on the reconstruction
         cube, by default "dirichlet" (zero, as iPSR: the surface is closed, and
         outliers do much less harm; the normals must point outward, with inward

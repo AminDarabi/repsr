@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 pdoc = ["pdoc>=16,<17"]
+test = ["pytest>=8.4"]
 
 [project.urls]
 Homepage = "https://github.com/AminDarabi/repsr"
@@ -33,3 +34,6 @@ packages = ["repsr"]
 
 [tool.setuptools.dynamic]
 version = { attr = "repsr.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

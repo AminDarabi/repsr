@@ -72,7 +72,13 @@ from repsr.psr import (
     _stiffness,
     _unique,
 )
-from repsr.utility import estimate_noise, find_outliers, initial_normal
+from repsr.utility import (
+    Boundary,
+    InitMethod,
+    estimate_noise,
+    find_outliers,
+    initial_normal,
+)
 
 
 def _rows(
@@ -470,7 +476,8 @@ class _Problem:
     def __init__(  # noqa: PLR0913
         self, points: np.ndarray, *, depth: int, full_depth: int,
         samples_per_node: float, point_weight: float, scale: float,
-        k_area: int, boundary: str = "dirichlet", fewer_cells: bool = False,
+        k_area: int, boundary: Boundary = "dirichlet",
+        fewer_cells: bool = False,
     ) -> None:
         if boundary not in ("dirichlet", "neumann"):
             error_message = f"Unknown boundary: {boundary}"
@@ -641,11 +648,11 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
     depth: int = 10,
     k_neighbors: int = 10,
     threshold: float = 0.175,
-    init_method: str = "visibility",
+    init_method: InitMethod = "visibility",
     weighted: bool = False,
     point_weight: float = 10.0,
     final_point_weight: float | None = None,
-    boundary: str = "dirichlet",
+    boundary: Boundary = "dirichlet",
     scale: float = 1.1,
     seed: int | None = None,
     noise: float | None = None,
@@ -679,11 +686,10 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         ``stop_fraction``) is below it, by default 0.175 (as iPSR; a smaller
         one costs more iterations for the same result, and is never reached on
         noisy points)
-    init_method : str, optional
+    init_method : {"random", "estimate", "heuristic", "visibility"}, optional
         Initial normals, by default "visibility" (the one of iPSR: about the
         same result as from random ones, in fewer iterations, and the same
         at every run). For open surfaces, see ``boundary``
-        [random, estimate, heuristic, visibility]
     weighted : bool, optional
         Divide the face normals by their distance to the samples
     point_weight : float, optional
@@ -694,7 +700,7 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         lower one gives a smoother and more accurate surface from the same
         normals of noisy points (iPSR, section 6.2); on clean points it loses
         detail. The systems are built a second time for it
-    boundary : str, optional
+    boundary : {"dirichlet", "neumann"}, optional
         Boundary condition of the indicator function on the domain, by
         default "dirichlet" (zero, as iPSR: the outside is outside); with
         "neumann" (as Open3D) the sign of the normals is free

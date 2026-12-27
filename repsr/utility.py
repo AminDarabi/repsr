@@ -7,8 +7,8 @@
 
 Functions:
 ----------
-- initial_normal(points: o3d.geometry.PointCloud, method: str = "random", \
-seed=None) -> np.ndarray:
+- initial_normal(points: o3d.geometry.PointCloud, \
+method: InitMethod = "random", seed=None) -> np.ndarray:
     Estimates initial normals for an unoriented point cloud using various \
 methods.
 - find_outliers(positions: np.ndarray) -> np.ndarray:
@@ -31,15 +31,20 @@ Dependencies:
 """
 
 from itertools import product
+from typing import Literal
 
 import numpy as np
 import open3d as o3d
 import scipy as sp
 
+# The values of these options, in the functions and in the commands
+Boundary = Literal["dirichlet", "neumann"]
+InitMethod = Literal["random", "estimate", "heuristic", "visibility"]
+
 
 def initial_normal(
         points: o3d.geometry.PointCloud,
-        method: str = "random",
+        method: InitMethod = "random",
         seed: int | np.random.Generator | None = None,
         most: int | None = None,
 ) -> np.ndarray:
@@ -51,9 +56,8 @@ def initial_normal(
     ----------
     points : o3d.geometry.PointCloud
         Unoriented point cloud
-    method : str, optional
+    method : {"random", "estimate", "heuristic", "visibility"}, optional
         Method to estimate normals, by default "random"
-        [random, estimate, heuristic, visibility]
 
         - random: uniform on the sphere
         - estimate: unoriented normals of the local planes (Open3D)

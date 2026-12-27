@@ -14,11 +14,13 @@ import argparse
 import inspect
 import sys
 from pathlib import Path
+from typing import get_args
 
 import numpy as np
 import open3d as o3d
 
 from ._cli import CLI
+from .utility import Boundary
 
 
 class _SolverCLI(CLI):
@@ -78,7 +80,7 @@ class _SolverCLI(CLI):
         parser.add_argument(
             "--boundary",
             type=str, default=cls.default("boundary"),
-            choices=["dirichlet", "neumann"],
+            choices=get_args(Boundary),
             help="Boundary condition on the reconstruction cube: dirichlet "
             "closes the surface (psr turns inward normals around for it), "
             "neumann is for open surfaces which span the points, e.g. a "

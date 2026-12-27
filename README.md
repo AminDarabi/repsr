@@ -40,7 +40,7 @@ o3d.io.write_triangle_mesh("mesh.ply", meshes[-1])
 
 The [guide](repsr/README.md) explains all the options, the method and the files of the code.
 
-To run the tests, clone the repository and run `python -m unittest discover -s tests` in it.
+To run the tests, clone the repository, and run `pip install -e ".[test]"` and `pytest` in it.
 
 ## Acknowledgment
 This project started as my course project in [Geometric Modeling and Shape Analysis (IFT6113)](https://www-labs.iro.umontreal.ca/~bmpix/teaching/6113), taught by Prof. [Mikhail Bessmeltsev](http://www-labs.iro.umontreal.ca/~bmpix/) at the Université de Montréal in Fall 2024, and I have developed it further since then. I really appreciate Mikhail for the awesome course and his great presentation. It helped me dive into the field and learn a lot!

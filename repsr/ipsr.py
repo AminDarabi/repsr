@@ -28,6 +28,7 @@ iterative Poisson surface reconstruction on a given point cloud.
 """
 
 import argparse
+from typing import get_args
 
 import numpy as np
 import open3d as o3d
@@ -37,6 +38,8 @@ import tqdm
 from repsr._solver import _SolverCLI
 from repsr.psr import poisson_reconstruction
 from repsr.utility import (
+    Boundary,
+    InitMethod,
     calculate_surfaces_normals,
     calculate_triangle_centroids,
     initial_normal,
@@ -52,13 +55,13 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     depth: int = 10,
     k_neighbors: int = 10,
     threshold: float = 0.175,
-    init_method: str = "visibility",
+    init_method: InitMethod = "visibility",
     weighted: bool = False,
     point_weight: float = 10.0,
     final_point_weight: float | None = None,
     scale: float = 1.1,
     seed: int | None = None,
-    boundary: str = "dirichlet",
+    boundary: Boundary = "dirichlet",
     stop_fraction: float = 0.001,
     fewer_cells: bool = False,
 ) -> tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]:
@@ -80,10 +83,9 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     threshold : float, optional
         The iterations stop when the average of the largest normal changes
         (see ``stop_fraction``) is below it, by default 0.175 (as iPSR)
-    init_method : str, optional
+    init_method : {"random", "estimate", "heuristic", "visibility"}, optional
         Method to estimate initial normals, by default "visibility" (the
         one of iPSR; with random normals some runs do not converge)
-        [random, estimate, heuristic, visibility]
     weighted : bool, optional
         Divide the face normals by their distance to the points
     point_weight : float, optional
@@ -99,7 +101,7 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         points, by default 1.1
     seed : int, optional
         Seed of the initial normals, by default None (not reproducible)
-    boundary : str, optional
+    boundary : {"dirichlet", "neumann"}, optional
         Boundary condition of :func:`repsr.psr.poisson_reconstruction`, by
         default "dirichlet" (as iPSR: the outside is outside, and the loop
         also converges from random normals); "neumann" leaves the global sign
@@ -235,7 +237,7 @@ class IPSR(_SolverCLI):
             "--init",
             dest="init_method",
             type=str, default=cls.default("init_method"),
-            choices=["random", "estimate", "heuristic", "visibility"],
+            choices=get_args(InitMethod),
             help="Method to estimate initial normals; visibility is the one "
             "of iPSR, hidden point removal from 26 viewpoints; use estimate "
             "for open surfaces (default: %(default)s)",
