@@ -12,8 +12,8 @@ the reconstruction itself: read the point cloud, save and plot the results.
 
 import argparse
 import inspect
-import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import open3d as o3d
@@ -99,15 +99,18 @@ class _SolverCLI(CLI):
 
     @classmethod
     def load(cls, args: argparse.Namespace) -> o3d.geometry.PointCloud:
-        """Read the input point cloud, without the points which are not finite,
-        and create the output directory (exit if one of them fails).
+        """Read the input point cloud, and create the output directory.
+
+        Without the points which are not finite. Exit if one of them fails.
+
         """
         points = o3d.io.read_point_cloud(
             args.input, remove_nan_points=True, remove_infinite_points=True)
         if not points.has_points():
-            sys.exit(f"repsr: error: no points could be read from {args.input}")
+            sys.exit(
+                f"repsr: error: no points could be read from {args.input}")
         try:
-            os.makedirs(args.output, exist_ok=True)
+            Path(args.output).mkdir(parents=True, exist_ok=True)
         except OSError as error:
             sys.exit(f"repsr: error: no output directory: {error}")
         return points
@@ -131,29 +134,30 @@ class _SolverCLI(CLI):
         meshes: list[o3d.geometry.TriangleMesh],
         normals: list[np.ndarray] | None = None,
     ) -> None:
-        """Save the last mesh and normals in the output directory (exit if
-        there is no surface, or if they cannot be saved).
+        """Save the last mesh and normals in the output directory.
 
         With ``--save-iters``, also the mesh and the normals of every
-        iteration. The normals are saved on a copy of the points.
+        iteration. The normals are saved on a copy of the points. Exit if
+        there is no surface, or if they cannot be saved.
 
         """
         if not meshes[-1].has_triangles():
             sys.exit("repsr: error: no surface was found, nothing is saved")
+        folder = Path(args.output)
         cloud = o3d.geometry.PointCloud(points.points)
 
         def write(suffix: str, index: int) -> None:
             # binary: ASCII files only keep 6 significant digits. Open3D
             # refuses the empty mesh of an iteration without surface
             done = o3d.io.write_triangle_mesh(
-                os.path.join(args.output, f"mesh{suffix}.ply"),
+                folder / f"mesh{suffix}.ply",
                 meshes[index], write_ascii=False, write_vertex_normals=False,
                 write_vertex_colors=False, write_triangle_uvs=False,
             ) or not meshes[index].has_triangles()
             if normals is not None:
                 cloud.normals = o3d.utility.Vector3dVector(normals[index])
                 done &= o3d.io.write_point_cloud(
-                    os.path.join(args.output, f"normals{suffix}.ply"),
+                    folder / f"normals{suffix}.ply",
                     cloud, write_ascii=False,
                 )
             if not done:
@@ -189,7 +193,7 @@ class _SolverCLI(CLI):
         plotter = Plotter(
             N=len(selected), title="Iterative Poisson Surface Reconstruction",
         )
-        for at, (i, title) in enumerate(zip(selected, titles)):
+        for at, (i, title) in enumerate(zip(selected, titles, strict=True)):
             vertices = np.asarray(meshes[i].vertices)
             plotter.at(at).show(
                 Mesh([vertices, np.asarray(meshes[i].triangles)]).clone(
@@ -202,7 +206,7 @@ class _SolverCLI(CLI):
             return
         scale = np.linalg.norm(positions.max(0) - positions.min(0)) * 0.01
         plotter = Plotter(N=len(selected), title="Estimated Normals")
-        for at, (i, title) in enumerate(zip(selected, titles)):
+        for at, (i, title) in enumerate(zip(selected, titles, strict=True)):
             cloud = Points(positions, r=10).clone(deep=False).cmap(
                 color, positions[:, 0], n_colors=256,
             )

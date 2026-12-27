@@ -44,8 +44,10 @@ from repsr.utility import (
 )
 
 
-def iterative_poisson_reconstruction(
+# every option of the method is a parameter, given by its name
+def iterative_poisson_reconstruction(  # noqa: PLR0913
     points: o3d.geometry.PointCloud,
+    *,
     max_iter: int = 30,
     depth: int = 10,
     k_neighbors: int = 10,
