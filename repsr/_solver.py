@@ -87,13 +87,6 @@ class _SolverCLI(CLI):
             "terrain (default: %(default)s)",
         )
         parser.add_argument(
-            "--fewer-cells",
-            action="store_true", default=cls.default("fewer_cells"),
-            help="Keep fewer octree cells around the points at the finest "
-            "depth: less time and memory on large dense point clouds, a "
-            "little less accurate on sparse ones",
-        )
-        parser.add_argument(
             "--plot", "-p",
             type=int, default=0,
             help="Number of iterations to plot (default: %(default)s)",

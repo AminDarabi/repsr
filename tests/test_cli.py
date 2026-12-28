@@ -36,7 +36,6 @@ Command = Literal["psr", "ipsr", "fused"]
 # line, and must be changed here too.
 COMMON = {
     "output": "out/", "plot": 0, "scale": 1.1, "boundary": "dirichlet",
-    "fewer_cells": False,
 }
 ITERATIONS = {
     "depth": 10, "point_weight": 10.0, "final_point_weight": None,
@@ -166,14 +165,14 @@ class TestParser:
             "3", "-i", "5", "-k", "20", "--threshold", "0.05", "--depth", "8",
             "-pw", "2", "-fpw", "0.5", "--scale", "1.2", "-w", "-s",
             "-p", "4", "--boundary", "neumann",
-            "--stop-fraction", "0.05", "--fewer-cells", "--noise", "0.1",
+            "--stop-fraction", "0.05", "--noise", "0.1",
             "--keep-outliers"])
         assert Fused.keywords(args) == {
             "init_method": "random", "seed": 3, "max_iter": 5,
             "k_neighbors": 20, "threshold": 0.05, "depth": 8,
             "point_weight": 2.0, "final_point_weight": 0.5, "scale": 1.2,
             "weighted": True, "boundary": "neumann", "stop_fraction": 0.05,
-            "fewer_cells": True, "noise": 0.1, "keep_outliers": True}
+            "noise": 0.1, "keep_outliers": True}
         assert (args.output, args.save_iters, args.plot) == (
             "results", True, 4)
 

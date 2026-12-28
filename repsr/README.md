@@ -10,7 +10,7 @@ or, equivalently, `python -m repsr {fused,ipsr,psr} points.ply [options]`. `reps
 
 The program saves in the output directory:
 - the final mesh (`mesh.ply`)
-- the points with their final normals (`normals.ply`)
+- the points with their final normals (`normals.ply`; not for `psr`)
 - with `-s`, the mesh of every iteration (`mesh_i.ply`) and the normals it was reconstructed from (`normals_i.ply`). These meshes have about twice as many triangles as the final one, because every triangle votes for the new normals
 
 For example, with a plot of 5 iterations and all the intermediate results:
@@ -20,16 +20,15 @@ repsr fused points.ply -k 15 -p 5 -o results/ -s
 
 ### Options of all the commands
 - `-o, --output`: Output directory (default: `out/`)
-- `--depth`: Depth of the Poisson octree (default: 10; 8 for `psr`). The octree stops refining where the points are sparse, but time and memory grow about 4 times per depth which is actually reached
+- `--depth`: Depth of the Poisson octree (default: 10; 8 for `psr`; at most 20). The octree stops refining where the points are sparse, but every further depth which is actually reached takes 2 to 3 times as much time and memory
 - `-pw, --point-weight`: Screening weight of the Poisson reconstruction (default: 10, as the original iPSR; 2 for `psr`)
 - `--scale`: Ratio between the reconstruction cube and the bounding box of the points (default: 1.1)
 - `--boundary`: What happens on the border of the reconstruction cube (default: `dirichlet`)
   - `dirichlet`: the border is outside, as in the original iPSR. The mesh is always closed, and outliers do much less harm to `psr`
   - `neumann`: the border is free, as in Open3D. The mesh is open where it reaches the border: for [open surfaces](#open-surfaces) which span the whole cloud, like a terrain, or for a room seen from inside
-- `--fewer-cells`: Keep fewer octree cells around the points at the finest depth. On a dense cloud of 100,000 points this saved a quarter to a third of the time and of the memory. On sparse points `psr` gets a little less accurate (0.1 points of IoU on average on our scans, 0.4 at most)
 - `-p, --plot`: Number of iterations to plot (default: 0)
 
-`psr` needs normals in the input file. They should point outward: if they point inward, `psr` turns them around and says so.
+`psr` needs normals in the input file. They should point outward: if they point inward, `psr` turns them around and says so. With `--boundary neumann` it keeps them, because a room which was scanned from inside has inward normals.
 
 ### Options of `ipsr` and `fused`
 - `--init`: Method to estimate initial normals (default: `visibility`). From random normals, both commands end at about the same result, in more iterations; with `--boundary neumann`, half of the normals can end on the wrong side
@@ -92,7 +91,7 @@ meshes, normals = repsr.iterative_poisson_reconstruction(points)
 ```
 Both return the mesh of every iteration (the last one is the result) and the normals. All the parameters are in the [documentation of the functions](https://amindarabi.github.io/repsr/repsr.html#api).
 
-[`repsr/psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) re-implements screened Poisson surface reconstruction with NumPy and SciPy only, following the discretization of the official code: adaptive octree with density-dependent depth, quadratic B-spline normal field, hierarchical trilinear basis with depth-weighted screening, cascadic conjugate gradient solve, SciPy KD-tree for the sample density, and surface extraction without cracks between cells of different sizes. It takes arrays:
+[`repsr/psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) re-implements screened Poisson surface reconstruction with NumPy and SciPy only, following the discretization of the official code: adaptive octree with density-dependent depth, quadratic B-spline normal field, hierarchical trilinear basis with depth-weighted screening, cascadic conjugate gradient solve, SciPy KD-tree for the sample density, and surface extraction without cracks between cells of different sizes. The grid of every depth is stored in bricks of 8×8×8 nodes, and the finer ones only have the bricks near the points ([`repsr/bricks.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/bricks.py)). The same small matrices work on all the bricks, so no matrix of a whole grid is stored. It takes arrays:
 ```python
 vertices, triangles, densities = repsr.poisson_reconstruction(points, normals, depth=8)
 ```
@@ -101,7 +100,7 @@ vertices, triangles, densities = repsr.poisson_reconstruction(points, normals, d
 iPSR repeats two steps: reconstruct the surface from the current normals with PSR, then update the normals from that surface. The original runs PSR as a black box, so every iteration rebuilds the octree, the density estimate and the linear systems, although only the normals change.
 
 Fused iPSR keeps these two steps, and changes how they run:
-1. **Build once.** Everything that depends only on the point positions is built one time: samples, density, octree, the matrices of the linear systems, and the matrices that give the right-hand side from the normals. An iteration applies these matrices to the normals, solves starting from the previous solution, extracts the surface and updates the normals.
+1. **Build once.** Everything that depends only on the point positions is built one time: samples, density, octree, the linear systems, and the matrices that spread the normals on the grids. An iteration spreads the normals, solves starting from the previous solution, extracts the surface and updates the normals.
 2. **Noise and outliers.** The noise of the points limits the depth of the iterations, and the points which are not on the surface are left out (see [Noisy points](#noisy-points) and [Outliers](#outliers)).
 
 As in the original iPSR, the indicator function is zero on the boundary of the domain (Dirichlet). This fixes which side is outside, so the loop also converges from random normals (`--init random`). `repsr ipsr` does the same.
@@ -118,7 +117,8 @@ The [technical report](https://amindarabi.github.io/repsr/report.html) explains 
 | [`fused.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/fused.py) | `repsr fused`: the loop of iPSR inside the solver |
 | [`ipsr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/ipsr.py) | `repsr ipsr`: the loop around the solver |
 | [`psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) | `repsr psr`: the Poisson solver, and the extraction of the surface |
-| [`utility.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/utility.py) | The initial normals, the noise, the outliers, and small functions for meshes |
+| [`bricks.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/bricks.py) | The grids of the solver, stored in bricks of 8×8×8 nodes, and what is done on them |
+| [`utility.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/utility.py) | The initial normals, the noise, the outliers, the threads, and small functions for meshes |
 | [`_solver.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/_solver.py) | What the three commands share: their common options, reading the points, saving and plotting the results |
 | [`_cli.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/_cli.py) | The base class of the commands |
 | [`__main__.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/__main__.py) | The start of the program, which chooses the command |

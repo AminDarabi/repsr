@@ -21,6 +21,8 @@ methods.
     Calculates the normal of each surface in the mesh.
 - signed_volume(vertices: np.ndarray, triangles: np.ndarray) -> float:
     Signed volume enclosed by a triangle mesh.
+- in_threads(function: Callable, items: Sequence) -> list:
+    Results of a function for some items, in threads.
 
 Dependencies:
 -------------
@@ -30,6 +32,10 @@ Dependencies:
 
 """
 
+import os
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cache
 from itertools import product
 from typing import Literal
 
@@ -40,6 +46,48 @@ import scipy as sp
 # The values of these options, in the functions and in the commands
 Boundary = Literal["dirichlet", "neumann"]
 InitMethod = Literal["random", "estimate", "heuristic", "visibility"]
+
+# 16 threads are not faster than 8 on a processor with 8 cores. This number
+# has nothing to do with the side of a brick, which is also 8
+_THREADS = min(os.cpu_count() or 1, 8)
+
+
+@cache
+def _pool() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(_THREADS)
+
+
+if hasattr(os, "register_at_fork"):   # a copy of the process has no threads
+    os.register_at_fork(after_in_child=_pool.cache_clear)
+
+
+def _start(function: Callable, item: object) -> Future:
+    """Call the function in a thread; right here when the program is ending."""
+    try:
+        return _pool().submit(function, item)
+    except RuntimeError as error:
+        # A pool takes no new work after the end of the main thread. With any
+        # other error, e.g. no new thread, it has the work and could still do
+        # it: twice, with this call
+        if "cannot schedule" not in str(error):
+            raise
+        future = Future()
+        future.set_result(function(item))
+        return future
+
+
+def in_threads(function: Callable, items: Sequence) -> list:
+    """Results of ``function`` for all the ``items``, in threads.
+
+    It helps where the time is spent in NumPy or SciPy: most of their calls
+    use only one core, and release the GIL.
+    The ``function`` must not call this one again: all the threads could wait
+    for each other.
+    """
+    if _THREADS == 1 or len(items) == 1:
+        return [function(item) for item in items]
+    futures = [_start(function, item) for item in items]
+    return [future.result() for future in futures]
 
 
 def initial_normal(
@@ -135,18 +183,29 @@ def _visibility_normal(
         return _visibility_normal(positions[some], radius)[nearest]
     low, high = positions.min(0), positions.max(0)
     unit = (positions - (low + high) / 2) / max((high - low).max(), 1e-12)
-    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(unit))
-    normals = np.zeros_like(unit)
-    for place in product([-1.5, 0.0, 1.5], repeat=3):
-        if not any(place):
-            continue
-        view = np.array(place)
+
+    def seen_from(
+            view: tuple[float, ...],
+    ) -> tuple[np.ndarray | slice, np.ndarray]:
+        """Points which are visible from there, and their directions to it."""
+        rays = view - unit
+        distances = np.linalg.norm(rays, axis=1, keepdims=True)
+        rays /= distances
+        # reflected in a large sphere around the view, the visible points are
+        # on the convex hull of all of them and the view
+        reflected = np.append(
+            rays * (distances - 2 * radius), np.zeros((1, 3)), axis=0)
         try:
-            visible = np.asarray(cloud.hidden_point_removal(view, radius)[1])
-        except RuntimeError:   # no convex hull: a few points, or a plane
-            visible = np.arange(len(unit))
-        rays = view - unit[visible]
-        normals[visible] += rays / np.linalg.norm(rays, axis=1)[:, None]
+            hull = sp.spatial.ConvexHull(reflected).vertices
+        except sp.spatial.QhullError:   # a few points, or a plane
+            return slice(None), rays
+        visible = hull[hull < len(unit)]
+        return visible, rays[visible]
+
+    normals = np.zeros_like(unit)
+    views = [view for view in product([-1.5, 0.0, 1.5], repeat=3) if any(view)]
+    for visible, rays in in_threads(seen_from, views):
+        normals[visible] += rays
 
     tiny = 1e-9   # no view, or views which cancel out
     hidden = np.linalg.norm(normals, axis=1) < tiny
@@ -332,7 +391,7 @@ def _count_neighbors(
     positions = tree.data
     some = probe[:max(int(2e6 / tree.query_ball_point(
         positions[probe[:100]], r, return_length=True).mean()), 100)]
-    found = tree.query_ball_point(positions[some], r)
+    found = tree.query_ball_point(positions[some], r, workers=-1)
     i = np.repeat(some, [len(j) for j in found])
     j = np.concatenate(found).astype(np.int64)
     apart = np.sum((positions[i] - positions[j]) ** 2, 1)

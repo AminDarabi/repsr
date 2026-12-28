@@ -36,7 +36,7 @@ import scipy as sp
 import tqdm
 
 from repsr._solver import _SolverCLI
-from repsr.psr import poisson_reconstruction
+from repsr.psr import _rows, poisson_reconstruction
 from repsr.utility import (
     Boundary,
     InitMethod,
@@ -63,7 +63,6 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     seed: int | None = None,
     boundary: Boundary = "dirichlet",
     stop_fraction: float = 0.001,
-    fewer_cells: bool = False,
 ) -> tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]:
     """Do Iterative Poisson surface reconstruction.
 
@@ -85,7 +84,8 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         (see ``stop_fraction``) is below it, by default 0.175 (as iPSR)
     init_method : {"random", "estimate", "heuristic", "visibility"}, optional
         Method to estimate initial normals, by default "visibility" (the
-        one of iPSR; with random normals some runs do not converge)
+        one of iPSR; random ones need more iterations, and can fail with the
+        "neumann" boundary)
     weighted : bool, optional
         Divide the face normals by their distance to the points
     point_weight : float, optional
@@ -112,8 +112,6 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         the stopping rule averages, by default 0.001 (0.1%, as iPSR). With a
         larger one the iterations stop earlier: 0.01 is faster with about the
         same result, much larger ones often stop too early
-    fewer_cells : bool, optional
-        Parameter of :func:`repsr.psr.poisson_reconstruction`
 
     Returns
     -------
@@ -142,7 +140,7 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         vertices, triangles, _ = poisson_reconstruction(
             positions, normals, depth=depth, point_weight=weight,
             scale=scale, boundary=boundary, densities=False,
-            fewer_cells=fewer_cells, fewer_triangles=last,
+            fewer_triangles=last,
         )
         return o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(vertices),
@@ -173,26 +171,18 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
 
         # every face votes for its nearest samples with its normal, divided by
         # the distance when weighted
-        divisor = distances + epsilon if weighted else \
+        weights = 1 / (distances + epsilon) if weighted else \
             np.ones_like(distances)
-        # filled, not stacked: bincount returns integers when there is no face
-        new_normals = np.empty((len(positions), 3))
-        for i in range(3):
-            new_normals[:, i] = np.bincount(
-                neighbors.ravel(),
-                (surfaces_normals[:, None, i] / divisor).ravel(),
-                len(positions),
-            )
+        votes = _rows(neighbors, weights, len(positions)).T
+        new_normals = votes @ surfaces_normals
 
         # a sample keeps its normal when it gets no vote, or votes which cancel
         # out: the normals of a small closed piece of surface around a noisy
         # sample sum to zero, and what is left is rounding. Relative to the
         # size of the votes, as that depends on the unit of the points
-        votes = np.linalg.norm(surfaces_normals, axis=1)[:, None] / divisor
-        total = np.bincount(
-            neighbors.ravel(), votes.ravel(), len(positions))
+        total = votes @ np.linalg.norm(surfaces_normals, axis=1)
         # large (k numbers per face): not kept during the next reconstruction
-        del distances, neighbors, divisor, votes
+        del distances, neighbors, weights, votes
         unchanged = np.linalg.norm(new_normals, axis=1) <= 1e-9 * total
         new_normals[unchanged] = current[unchanged]
 

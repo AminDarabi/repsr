@@ -31,7 +31,7 @@ This report describes repsr, which has PSR, iPSR and a new variant, fused iPSR. 
 1. **The loop runs inside the solver** (section 4.1). Only the normals change between two iterations, so the octree and the linear systems are built once.
 2. **The octree depth follows the noise** (section 4.2). The noise is measured from the points, and no depth has to be chosen by hand.
 3. **Outliers are left out** (section 4.3), while parts of the surface with few points are kept.
-4. **An implementation which is made to be read** (section 3). Each method is one Python file, and PSR follows the discretization of the official C++ code.
+4. **An implementation which is made to be read** (section 3). The solver is one Python file, with its grids in another one, and each loop is a short file of its own. PSR follows the discretization of the official C++ code.
 5. **Ablations** (section 5.4), and a list of the ideas which did not work (section 6).
 
 **What we compare.** We compare fused iPSR only with our own implementation of iPSR. Both use the same solver and the same language, so a difference between them comes from the method. We did not run the program of the authors of iPSR, so this report says nothing about its speed or its quality.
@@ -57,7 +57,8 @@ Its authors report 5 to 30 iterations, even from random normals [3].
 [`psr.py`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) implements screened PSR with NumPy and SciPy, without compiled code of its own. It follows the discretization of the official code: an octree whose depth depends on the density of the points, a normal field of quadratic B-splines, trilinear functions at every depth, screening weighted by depth, and a solution from coarse to fine. Some parts are different:
 
 - The density comes from the 16 nearest neighbors of every point.
-- The linear systems are solved with conjugate gradients, which need the whole matrix of a depth in memory. The official code keeps only a few slices of it.
+- The grid of every depth is stored in bricks of 8×8×8 nodes. Beyond depth 5, only the bricks near the points exist.
+- The linear systems are solved with conjugate gradients, and without their matrices: the same small matrix works on all the bricks. The official code uses Gauss-Seidel sweeps, and keeps only a few slices of a matrix in memory.
 - The octree keeps the cells within two cells of a point.
 - The default border condition is Dirichlet: $\chi$ is 0 on the border of the box around the points. So the outside is always outside, and the mesh is closed. With the Neumann condition, turning all the normals around gives the same energy, and whole regions can settle on the wrong side.
 
@@ -85,7 +86,7 @@ The normals enter the linear systems of PSR only on the right-hand side, and lin
 
 $$A_d x_d=R_d n+s_d-C_d x_{\mathrm{coarser}}$$
 
-Here $n$ are the normals of all the points, $A_d$ holds the gradient and the screening terms, $s_d$ is the constant part of the screening, and $C_d$ takes the solution of the coarser depths into account. $A_d$, $R_d$, $C_d$ and $s_d$ depend only on the positions of the points. Fused iPSR builds them once, as sparse matrices. An iteration multiplies the normals by $R_d$, solves the systems starting from the previous solution, extracts the surface and updates the normals. The discretization stays the one of `psr.py`.
+Here $n$ are the normals of all the points, $A_d$ holds the gradient and the screening terms, $s_d$ is the constant part of the screening, and $C_d$ takes the solution of the coarser depths into account. $A_d$, $R_d$, $C_d$ and $s_d$ depend only on the positions of the points. So fused iPSR prepares them once: the octree, the weights which spread the normals on the grids, and the screening terms. The rest are a few small matrices, the same for every brick. An iteration spreads the normals, solves the systems starting from the previous solution, extracts the surface and updates the normals. The discretization stays the one of `psr.py`.
 
 ### 4.2 The depth follows the noise
 In cells smaller than the noise, the surface follows the noise. It folds around single points, and its normals are wrong. PSR refines the octree where the points are dense, whether they are noisy or not. The authors of iPSR advise a smaller depth for noisy points, but the user has to choose it.
@@ -145,7 +146,7 @@ All the options have their default values, unless a table says otherwise. The ru
 | Time | 14 s | 1.5 s |
 | Peak memory | 343 MB | 382 MB |
 
-On the 15 clean scans, both give about the same result, and fused iPSR is 2.5 to 6 times faster. On the 5 noisy scans it is better on average (IoU 83.8% against 82.4%) and 13 to 22 times faster. There, iPSR uses nearly all its 30 iterations, in cells smaller than the noise.
+On the 15 clean scans, both give about the same result, and with this version fused iPSR was 2.5 to 6 times faster. On the 5 noisy scans it is better on average (IoU 83.8% against 82.4%) and was 13 to 22 times faster. There, iPSR uses nearly all its 30 iterations, in cells smaller than the noise. The solver has been changed since version 0.3.1: now the factors are 1.4 to 2.7 and 6.5 to 14.
 
 Both reconstruct thin parts with few points badly. More than half of the lost volume is in one of the five shapes, `daratech`, whose walls are thinner than two distances between its points. The median IoU is 91%.
 
@@ -183,7 +184,7 @@ On the 10 scans with outliers, fused iPSR reaches an IoU of 88%, and iPSR 21%.
 - **Noise:** the smaller depth matters most, also for iPSR. With fused iPSR, 14 of the 19 clouds with medium noise and 10 of those with high noise reach 98%.
 - **The start** hardly matters for fused iPSR. From random normals, the means are within 0.4 points on the clean, medium and high noise clouds, and on the 20 scans.
 
-For PSR alone, `repsr psr` took 1.6 to 2.4 times as long as the official C++ code in Open3D [10], on 5 clouds of 100,000 points at depths 8 and 10.
+For PSR alone, `repsr psr` took 34 to 52% of the time of the official C++ code in Open3D [10], on 4 clouds of 100,000 points at depths 8 and 10, and about the same memory. Both ran with their default border condition, which is Dirichlet for repsr and Neumann for Open3D. Open3D contains version 12 of the official code; we did not compare with newer versions.
 
 > **Figure 3 (TODO). Depth and noise.** Correct normals against the noise, for iPSR at depths 5 to 10 and for fused iPSR. Next to it, the measured noise against the true one.
 
@@ -205,7 +206,6 @@ For PSR alone, `repsr psr` took 1.6 to 2.4 times as long as the official C++ cod
 | `--boundary neumann --init random` | | | | | | | | |
 | `-k 5`: fewer neighbors | | | | | | | | |
 | `-k 20`: more neighbors | | | | | | | | |
-| `--fewer-cells`: a smaller octree | | | | | | | | |
 
 **Table 7 (TODO).** From iPSR to fused iPSR, one step at a time. It shows how much comes from the loop inside the solver, and how much from the rules for noise and outliers, which would help iPSR too.
 
@@ -247,7 +247,7 @@ We tried these changes with earlier versions of the code, and left them out:
 - **Other noise:** the measure is made for Gaussian noise, and it is one number for the whole cloud. It can be much too low when the points fill a layer evenly, and too high for points on a regular 3D grid.
 - **Outliers:** a part with much fewer points than the rest, which is noisy too, can be taken for outliers.
 - **Open surfaces,** such as a terrain, need `--boundary neumann --init estimate`, and even then not every shape succeeds.
-- **Memory:** the matrices stay in memory during the whole loop. A clean cloud of 100,000 points needs about 3 GB, and 2 GB with iPSR.
+- **Memory:** every triangle votes for its nearest points, and the mesh of every iteration is kept. A clean cloud of 100,000 points needs about 1 GB at depth 10 (3 GB with version 0.3.1, table 5), and a million points about 9 GB.
 - **Convergence:** as for iPSR, we know of no proof. The loop always ends after 60 iterations.
 
 > **Figure 6 (TODO). Where it fails.** A noisy thin wall, a layer which the points fill evenly, and an open surface with the default options.

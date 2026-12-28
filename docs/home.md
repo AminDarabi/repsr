@@ -22,7 +22,7 @@ pip install git+https://github.com/AminDarabi/repsr
 | [`repsr ipsr`](https://github.com/AminDarabi/repsr/blob/main/repsr/ipsr.py) | For points without normals. It runs PSR in a loop and estimates the normals on the way. |
 | [`repsr psr`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) | For points with normals. Screened PSR, with the same discretization as the official C++ code. |
 
-Each one is in one Python file which you can read and change.
+Each one is in one Python file which you can read and change. All three use the solver in `psr.py`, and its grids are in [one more file](https://github.com/AminDarabi/repsr/blob/main/repsr/bricks.py).
 
 ## Quick start
 
@@ -56,7 +56,7 @@ o3d.io.write_triangle_mesh("mesh.ply", meshes[-1])
 
 The [guide](repsr.html#options) explains all the options.
 
-<h2 id="results">The same surface in a third of the time</h2>
+<h2 id="results">The same surface in less time</h2>
 
 On clean points, `fused` gives about the same surface as `ipsr`, but it builds the octree and the linear systems only once.
 
@@ -66,7 +66,7 @@ On clean points, `fused` gives about the same surface as `ipsr`, but it builds t
     <source media="(prefers-reduced-motion: reduce)" srcset="images/ipsr-vs-fused-still.webp">
     <img loading="lazy" src="images/ipsr-vs-fused.webp" width="800" height="420" alt="repsr ipsr and repsr fused side by side on the same 100,000 points: ipsr needs 71 seconds, fused 23 seconds">
   </picture>
-  <figcaption>The same 100,000 points and the same random start, on a laptop, shown at 10 times the real speed. The bars are the time.</figcaption>
+  <figcaption>The same 100,000 points and the same random start, on a laptop, shown at 10 times the real speed. The bars are the time. Recorded with version 0.3.1: both are faster now, <code>ipsr</code> more than <code>fused</code>.</figcaption>
 </figure>
 
 ## Noise and outliers
@@ -82,11 +82,11 @@ On clean points, `fused` gives about the same surface as `ipsr`, but it builds t
 | | | `ipsr` | `fused` |
 |---|---|---|---|
 | 20 scans, clean and noisy | Overlap with the true shape (IoU) | 82.6% | 82.8% |
-| | Mean time on a laptop | 14 s | 1.5 s |
+| | Mean time on a laptop | 3.8 s | 0.8 s |
 | 10 scans with outliers | Overlap with the true shape (IoU) | 21% | 88% |
 | 19 clouds with high noise | Normals on the correct side | 90.8% | 94.5% |
 
-On the noisy clouds, `ipsr` got the depth which `fused` found. Thin walls with few points are reconstructed badly by both. The [technical report](report.html) has all the results, how they were measured, and the limits.
+On the noisy clouds, `ipsr` got the depth which `fused` found. Thin walls with few points are reconstructed badly by both. The [technical report](report.html) has all the results, how they were measured, and the limits. Its times are still the ones of version 0.3.1.
 
 ## How iPSR works
 

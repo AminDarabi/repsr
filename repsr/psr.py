@@ -26,7 +26,8 @@ for every depth ``d`` in turn, where ``chi`` is the sum of the depths up to
 * ``chi`` is represented in a *hierarchical* basis: the sum, over octree
   depths, of trilinear (first-order B-spline) hat functions on the grid of
   spacing ``2^-d``. Depths ``<= full_depth`` are complete grids; finer depths
-  only keep nodes near the samples (adaptive).
+  only have the nodes near the samples (adaptive). The grids are stored in
+  bricks of 8^3 nodes (see :mod:`repsr.bricks`).
 * Screening: at depth ``d`` the samples are gathered per cell ``c`` (their
   centroid ``p_c`` and total weight ``W_c``) and weighted by ``2^d``, as in
   PoissonRecon.
@@ -40,16 +41,19 @@ for every depth ``d`` in turn, where ``chi`` is the sum of the depths up to
 
 The SciPy KD-tree gives the sampling density (the area ``Area/N`` covered by
 each sample, from its nearest neighbours), from which the splatting depths
-are derived, and the per-vertex density returned along with the mesh. All
-sparse data (octree nodes, normal field) are sorted integer keys of the grid
-of each depth; the B-spline operations are separable, one axis at a time.
+are derived, and the per-vertex density returned along with the mesh. The
+stiffness matrix of a depth is not stored: the values around all its bricks are
+multiplied with the same small matrix. A node only has its diagonal and its
+last solution. What depends on the samples is stored as sparse matrices: their
+splats (27 entries per sample and depth), the screening and the interpolation
+(8 entries). The solver works in single precision, as PoissonRecon; the points
+are in double precision, which large coordinates, e.g. the ones of a map, need.
 
 Known differences from the C++ code: the density comes from k-NN instead of
 a splatted kernel density, linear systems are solved by conjugate gradients
-instead of Gauss-Seidel, on the whole matrix of a depth (the C++ code keeps a
-few slices of it in memory), the active nodes are those within two cells of
-the samples, and the boundary condition is Dirichlet by default (as iPSR;
-Neumann in PoissonRecon and Open3D).
+instead of Gauss-Seidel, the active nodes are those within two cells of the
+samples, and the boundary condition is Dirichlet by default (as iPSR; Neumann
+in PoissonRecon and Open3D).
 
 Example:
 -------
@@ -61,422 +65,330 @@ Example:
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable
+from functools import partial
+from typing import NamedTuple
 
 import numpy as np
 import scipy.sparse as sps
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
 
 from repsr._solver import _SolverCLI
+from repsr.bricks import (
+    AROUND,
+    CORNERS,
+    DIVERGENCE,
+    NODES,
+    OFFSETS,
+    REFINE,
+    SIDE,
+    STIFFNESS,
+    Bricks,
+    cube,
+    encode,
+    in_blocks,
+    place_around,
+)
 from repsr.utility import Boundary, normals_point_inward
 
-# corner c of a cell sits at offset ((c >> 0) & 1, (c >> 1) & 1, (c >> 2) & 1)
-_CORNERS = np.array([[(c >> a) & 1 for a in range(3)] for c in range(8)])
-# the 27 offsets {-1, 0, 1}^3
-_OFFSETS = np.stack(np.meshgrid(
-    [-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing="ij"), -1).reshape(-1, 3)
-# refinement of a quadratic B-spline: cell j -> cells 2j + shift
-_REFINE = np.array([-1, 0, 1, 2]), np.array([1.0, 3.0, 3.0, 1.0]) / 4
+# ---- Points and the functions of a grid ----
 
-# Sparse grid data of depth d: sorted keys of the grid of (2^d + 1)^3 nodes
-# (the cells of the depth use the same keys as their lowest corner), and the
-# values at these keys.
-_Sparse = tuple[np.ndarray, np.ndarray]
+def _cells(x: np.ndarray, res: int) -> np.ndarray:
+    """Cells of the grid ``res`` which hold the points ``x``."""
+    return np.clip(np.floor(x * res).astype(np.int64), 0, res - 1)
 
 
-def _quadratic(t: np.ndarray) -> np.ndarray:
-    """Quadratic B-spline centred at 0 (support ``(-1.5, 1.5)``)."""
-    t = np.abs(t)
-    inner, outer = 0.5, 1.5   # the knots
-    return np.where(t < inner, 0.75 - t ** 2,
-                    np.where(t < outer, 0.5 * (outer - t) ** 2, 0.0))
+def _morton(cells: np.ndarray, depth: int) -> np.ndarray:
+    """Keys which sort ``cells`` along a Morton curve.
 
-
-def _hat_quadratic_integrals() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Integrals of a hat function against the quadratic B-splines.
-
-    On the unit grid, the integrals of the hat function of node 0 (and of its
-    derivative) against the quadratic B-spline of cell ``o`` (centred at
-    ``o + 1/2``), for the overlapping cells ``o = -2 .. 1``. Exact (3-point
-    Gauss quadrature on each unit interval of the hat).
+    The bits of the three coordinates in turn: without its last three bits,
+    the key of a cell is the one of its parent.
     """
-    gx, gw = np.polynomial.legendre.leggauss(3)
-    x = np.concatenate([(gx - 1) / 2, (gx + 1) / 2])
-    w = np.concatenate([gw, gw]) / 2
-    cells = np.arange(-2, 2)
-    b = _quadratic(x[None] - cells[:, None] - 0.5) * w
-    return cells, b @ (1 - np.abs(x)), b @ -np.sign(x)
+    return sum((((cells >> bit & 1) @ np.array([4, 2, 1])) << 3 * bit
+                for bit in range(depth)), np.zeros(len(cells), np.int64))
 
 
-_HAT_QUADRATIC = _hat_quadratic_integrals()
+def _rows(places: np.ndarray, values: np.ndarray, size: int) -> sps.csr_array:
+    """Sparse matrix with the same number of entries in every row.
 
-
-def _refined(table: np.ndarray) -> np.ndarray:
-    """``table`` (over cells -2 .. 1) for the B-splines of the coarser grid.
-
-    They are refined on the fly: node ``m`` and coarse cell ``j`` interact when
-    ``m - 2 j`` is in -2 .. 4.
+    ``places`` and ``values``: their columns (below ``size``) and values.
     """
-    out = np.zeros(7)
-    for shift, weight in zip(*_REFINE, strict=True):
-        for cell, value in zip(_HAT_QUADRATIC[0], table, strict=True):
-            out[shift - cell + 2] += weight * value
-    return out
+    # smaller integers are faster, where they are enough
+    kind = np.int32 if max(size, places.size) < 1 << 31 else np.int64
+    first = np.arange(0, places.size + 1, places.shape[1], dtype=kind)
+    return sps.csr_array(
+        (values.astype(np.float32).ravel(), places.astype(kind).ravel(),
+         first), shape=(len(places), size))
 
 
-def _encode(ijk: np.ndarray, m: int) -> np.ndarray:
-    """Integer key of grid coordinates ``ijk`` on an ``m^3`` grid."""
-    ijk = ijk.astype(np.int64, copy=False)
-    return (ijk[..., 0] * m + ijk[..., 1]) * m + ijk[..., 2]
+def _hats(
+    bricks: Bricks, x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Hat functions of a depth which are not zero at the points ``x``.
 
-
-def _decode(keys: np.ndarray, m: int) -> np.ndarray:
-    """Inverse of :func:`_encode`."""
-    return np.stack([keys // (m * m), (keys // m) % m, keys % m], -1)
-
-
-def _lookup(sorted_keys: np.ndarray, query: np.ndarray) -> np.ndarray:
-    """Index of every ``query`` key in ``sorted_keys``, -1 if absent."""
-    if len(sorted_keys) == 0:
-        return -np.ones(query.shape, dtype=np.int64)
-    idx = np.minimum(np.searchsorted(sorted_keys, query), len(sorted_keys) - 1)
-    return np.where(sorted_keys[idx] == query, idx, -1)
-
-
-def _sort(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Sorting order of ``keys`` and the start of every run of equal keys.
-
-    Faster than ``np.unique`` with inverse; the stable sort is the fastest on
-    keys made of a few sorted parts, as most of them here.
+    Returns the brick of every point, the 8 corners of its cell, counted from
+    the first node of the brick, and the values of their hats at the point. A
+    point which is in no brick gets one which has a corner of the cell, the
+    number ``bricks.n`` when there is none.
     """
-    order = np.argsort(keys, kind="stable")
-    keys = keys[order]
-    start = np.r_[True, keys[1:] != keys[:-1]][:len(keys)]
-    return order, np.flatnonzero(start)
-
-
-def _unique(keys: np.ndarray) -> np.ndarray:
-    """Sorted unique keys."""
-    keys = np.sort(keys, kind="stable")
-    return keys[np.r_[True, keys[1:] != keys[:-1]]] if len(keys) else keys
-
-
-def _merge(keys: np.ndarray, vals: np.ndarray) -> _Sparse:
-    """Sum the values of duplicated keys (sparse grid data, sorted keys)."""
-    if len(keys) == 0:
-        return keys, vals
-    order, start = _sort(keys)
-    return keys[order[start]], np.add.reduceat(vals[order], start, axis=0)
-
-
-# it needs all of them: the data, the grid and the filter
-def _convolve(  # noqa: PLR0913
-    keys: np.ndarray, vals: np.ndarray, m: int, axis: int, *,
-    shifts: np.ndarray, weights: np.ndarray, size: int, refine: bool = False,
-    total: bool = False, nodes: np.ndarray | None = None,
-) -> _Sparse:
-    """One axis of a separable convolution of sparse data on the grid ``m^3``.
-
-    The value at a grid point is added, times ``weights[k]``, ``shifts[k]``
-    further along ``axis`` (after doubling the coordinate when ``refine``);
-    the points outside ``[0, size)`` are dropped. The nodes (``size == m``)
-    are moved to the border instead: the hats of the border nodes continue
-    outside the domain as constants, where the splines of the border cells
-    reach. The components of a value are summed when ``total``, and only the
-    values at ``nodes`` (sorted keys) are kept when they are given.
-    """
-    stride = m ** (2 - axis)
-    coord = keys // stride % m
-    if refine:
-        keys, coord = keys + coord * stride, 2 * coord
-    out_keys, out_vals = [], []
-    for shift, weight in zip(shifts, weights, strict=True):
-        to = coord + shift
-        if size == m:
-            to = np.clip(to, 0, m - 1)
-        moved = keys + (to - coord) * stride
-        ok = (to >= 0) & (to < size)
-        if nodes is not None:
-            ok &= _lookup(nodes, moved) >= 0
-        out_keys.append(moved[ok])
-        out_vals.append(vals[ok] @ weight if total else vals[ok] * weight)
-    return _merge(np.concatenate(out_keys), np.concatenate(out_vals))
-
-
-def _splat(x: np.ndarray, v: np.ndarray, depth: int) -> _Sparse:
-    """Splat the vectors ``v`` at ``x`` on the cells of a depth.
-
-    With the quadratic B-splines of the cells, normalised to a unit integral.
-    """
-    res = 1 << depth
-    g = x * res
-    cell = np.clip(np.floor(g).astype(np.int64), 0, res - 1)
-    t = g - cell - 0.5
-    w = np.stack([0.5 * (0.5 - t) ** 2, 0.75 - t ** 2, 0.5 * (0.5 + t) ** 2])
-    keys = _encode(cell, res + 1)[None] + _encode(_OFFSETS, res + 1)[:, None]
-    weight = (w[_OFFSETS[:, 0] + 1, :, 0] * w[_OFFSETS[:, 1] + 1, :, 1] *
-              w[_OFFSETS[:, 2] + 1, :, 2]).reshape(-1, 1)
-    vals = np.tile(v * res ** 3, (len(_OFFSETS), 1)) * weight
-    moved = cell[None] + _OFFSETS[:, None]
-    ok = np.all((moved >= 0) & (moved < res), axis=2).ravel()
-    return _merge(keys.ravel()[ok], vals[ok])
-
-
-def _divergence(
-    keys: np.ndarray, field: np.ndarray, res: int, *, refine: bool = False,
-    nodes: np.ndarray | None = None,
-) -> _Sparse:
-    """Project a quadratic B-spline field on the gradients of the hats.
-
-    ``field``: its coefficients on the cells ``keys`` of the grid ``res``, or
-    of the grid ``res / 2`` when ``refine``. The hat functions are the ones of
-    the grid ``res``: returns the node keys and ``<grad phi_m, V>``, only for
-    ``nodes`` (sorted keys) when they are given. Separable:
-    ``(G x M x M) V_x + (M x G x M) V_y + (M x M x G) V_z``.
-    """
-    cells, mass, grad = _HAT_QUADRATIC
-    shifts = -cells
-    if refine:
-        shifts, mass, grad = np.arange(-2, 5), _refined(mass), _refined(grad)
-    for axis, last in enumerate((False, False, True)):
-        weights = np.where(np.arange(3) == axis, grad[:, None],
-                           mass[:, None] / res)
-        keys, field = _convolve(
-            keys, field, res + 1, axis, shifts=shifts, weights=weights,
-            size=res + 1, refine=refine, total=last,
-            nodes=nodes if last else None)
-    return keys, field
-
-
-def _restrict(keys: np.ndarray, vals: np.ndarray, res: int) -> _Sparse:
-    """Restrict values on the hats of the grid ``2 res`` to the grid ``res``.
-
-    A coarse hat is the sum of the fine hats with weights 1/2, 1, 1/2 along
-    every axis.
-    """
-    m = 2 * res + 1
-    for axis in range(3):
-        stride = m ** (2 - axis)
-        coord = keys // stride % m
-        half = keys - (coord - coord // 2) * stride
-        odd = coord % 2 == 1
-        keys, vals = _merge(
-            np.concatenate([half, half[odd] + stride]),
-            np.concatenate([np.where(odd, 0.5, 1.0) * vals, 0.5 * vals[odd]]))
-    return _encode(_decode(keys, m), res + 1), vals
-
-
-def _basis(x: np.ndarray, res: int) -> tuple[np.ndarray, np.ndarray]:
-    """Hat functions of a depth that are non-zero at the points ``x``.
-
-    Returns the keys (on the node grid ``res + 1``) of the 8 corners of the
-    cell containing each point and the values of their hat functions, both
-    ``(n, 8)``.
-    """
-    g = x * res
-    cell = np.clip(np.floor(g).astype(np.int64), 0, res - 1)
-    f = g - cell
+    cell = _cells(x, bricks.res)
+    brick = bricks.number(cell >> 3)
+    left = np.flatnonzero(brick == bricks.n)
+    brick[left] = bricks.number((cell[left, None] + CORNERS) >> 3).min(1)
+    first = SIDE * bricks.ijk.take(brick, axis=0, mode="clip")
+    f = x * bricks.res - cell
     w = np.stack([1 - f, f], -1)
-    values = (w[:, 0, _CORNERS[:, 0]] * w[:, 1, _CORNERS[:, 1]] *
-              w[:, 2, _CORNERS[:, 2]])
-    return _encode(cell, res + 1)[:, None] + _encode(_CORNERS, res + 1), values
+    values = (w[:, 0, CORNERS[:, 0]] * w[:, 1, CORNERS[:, 1]] *
+              w[:, 2, CORNERS[:, 2]])
+    return brick, (cell - first)[:, None] + CORNERS, values
 
 
-def _dilate(cells: np.ndarray, m: int, shifts: Sequence[int]) -> np.ndarray:
-    """Sorted keys (on the grid ``m``) of the ``cells`` moved by ``shifts``.
+def _interpolation(
+    bricks: Bricks, brick: np.ndarray, nodes: np.ndarray, values: np.ndarray,
+) -> sps.csr_array:
+    """Matrix which gives the values of a function at some points.
 
-    These are the cells ``cells + s`` for every ``s`` in ``shifts^3``, e.g.
-    ``range(-1, 2)`` for the cells within one cell (separable: one axis at a
-    time).
+    From its values at the nodes -1 .. 8 around the bricks. The points are
+    given by the results of :func:`_hats`.
     """
-    keys = _unique(_encode(cells, m))
-    for axis, stride in enumerate((m * m, m, 1)):
-        coord = _decode(keys, m)[:, axis]
-        keys = _unique(np.concatenate([
-            keys[(coord + s >= 0) & (coord + s < m)] + s * stride
-            for s in shifts]))
-    return keys
+    return _rows(place_around(nodes) * bricks.n + brick[:, None], values,
+                 AROUND * bricks.n)
 
 
-def _gather(
-    x: np.ndarray, w: np.ndarray, res: int, region: np.ndarray | None = None,
+def _splats(
+    bricks: Bricks, x: np.ndarray, weights: np.ndarray,
+) -> sps.csc_array:
+    """Matrix (cells x points) which splats values at ``x`` on the cells.
+
+    With the quadratic B-splines of the cells, normalised to a unit integral,
+    times the ``weights`` of the points.
+    """
+    res = bricks.res
+
+    def block(b: slice) -> tuple[np.ndarray, np.ndarray]:
+        cell = _cells(x[b], res)
+        t = x[b] * res - cell - 0.5
+        w = np.stack([0.5 * (0.5 - t) ** 2, 0.75 - t ** 2,
+                      0.5 * (0.5 + t) ** 2], -1)
+        w[..., 0][cell == 0] = 0         # nothing outside the domain
+        w[..., 2][cell == res - 1] = 0
+        i, j, k = OFFSETS.T + 1
+        values = (w[:, 0, i] * w[:, 1, j] * w[:, 2, k] *
+                  (weights[b] * res ** 3)[:, None])
+        return bricks.place((cell & 7)[:, None] + OFFSETS,
+                            bricks.number(cell >> 3)[:, None]), values
+
+    places, values = (
+        np.concatenate(a) for a in
+        zip(*in_blocks(block, len(x), 1 << 11), strict=True))
+    return _rows(places, values, NODES * (bricks.n + 1)).T
+
+
+# ---- The linear system of a depth ----
+
+def _dot(a: np.ndarray, b: np.ndarray) -> float:
+    """Dot product: of every row, then their sum in double precision."""
+    return float(np.einsum("ij,ij->i", a, b).sum(dtype=np.float64))
+
+
+class _System:
+    """The linear system of one depth, and its last solution ``x``.
+
+    ``(K + S^T S) x = <grad phi, V - grad chi> + S^T w (1/2 - chi)``
+
+    with the hats ``phi`` of the depth, the solution ``chi`` of the coarser
+    depths, the stiffness matrix K (``stiffness``, for every brick), and the
+    screening at the ``points`` (cell centroids): ``w`` are the roots of their
+    ``weights``, and ``S = w phi`` (``screen``). Only the right-hand side
+    depends on the normals, through V and ``chi``.
+    ``free``: 0 at the nodes which are too far from the samples to be unknowns,
+    1 at the others (None: a complete grid, no node is too far).
+    """
+
+    def __init__(
+        self, bricks: Bricks, points: np.ndarray, weights: np.ndarray,
+        free: np.ndarray | None,
+    ) -> None:
+        self.bricks = bricks
+        # h = 1 / res is the spacing: h^3 (volume) / h^2 (two derivatives)
+        self.stiffness = STIFFNESS * np.float32(1 / bricks.res)
+
+        # ``screen`` has only the nodes which it reaches: it is faster
+        brick, nodes, values = _hats(bricks, points)
+        places = bricks.place(nodes, brick[:, None])
+        reached = np.zeros(NODES * (bricks.n + 1), dtype=bool)
+        reached[places] = True
+        self.reached = np.flatnonzero(reached)
+        self.root_weights = np.sqrt(weights).astype(np.float32)
+        self.screen = _rows(
+            np.cumsum(reached, dtype=np.int32)[places] - 1,
+            self.root_weights[:, None] * values, len(self.reached))
+        self.interpolation = _interpolation(bricks, brick, nodes, values)
+
+        # Infinity, for a zero in ``r / diagonal``, at the nodes which are no
+        # unknowns: where ``free`` is 0, on the border (Dirichlet), outside the
+        # domain (there, ``mirror`` puts the images) or in no brick.
+        diagonal = bricks.zeros() + self.stiffness.diagonal()[:, None]
+        bricks.cut(diagonal)
+        if free is not None:
+            diagonal *= free
+        diagonal[diagonal == 0] = diagonal[:, -1] = np.inf
+        diagonal.reshape(-1)[self.reached] += np.bincount(
+            self.screen.indices, self.screen.data ** 2, len(self.reached))
+        self.diagonal = diagonal
+        self.x = bricks.zeros()
+
+    def _stiff(
+        self, around: Callable[[slice], np.ndarray], out: np.ndarray,
+    ) -> None:
+        """Stiffness matrix times a function, given ``around`` the bricks."""
+        def block(b: slice) -> None:
+            out[:, b] = self.stiffness @ around(b)
+        in_blocks(block, self.bricks.n)
+        self.bricks.cut(out)
+
+    def product(self, p: np.ndarray, out: np.ndarray) -> None:
+        """Matrix of the system times ``p``, which gets its mirror images."""
+        self.bricks.mirror(p)
+        self._stiff(partial(self.bricks.around, p), out)
+        out.reshape(-1)[self.reached] += self.screen.T @ (
+            self.screen @ p.reshape(-1)[self.reached])
+
+    def solve(
+        self, r: np.ndarray, chi: np.ndarray, cg_tol: float, cg_iters: int,
+    ) -> None:
+        """Solve with conjugate gradients, from the last solution.
+
+        ``r``: ``<grad phi, V>`` at the nodes (it is overwritten); ``chi``: the
+        solution of the coarser depths, around the bricks. The one of this
+        depth is added to it.
+        """
+        x, q, diagonal = self.x, self.bricks.zeros(), self.diagonal
+        self._stiff(lambda b: chi[:, b], q)   # <grad phi, grad chi>
+        r -= q
+        r.reshape(-1)[self.reached] += self.screen.T @ (self.root_weights * (
+            0.5 - self.interpolation @ chi.reshape(-1)))
+        # the tolerance is relative to the right-hand side (x = 0)
+        p = r / diagonal
+        # numbers of single precision do not get much closer
+        smallest = max(cg_tol, 1e-5) ** 2 * _dot(r, p)
+        if x.any():
+            self.product(x, q)
+            r -= q
+            p = r / diagonal
+
+        z = np.empty_like(r)   # also for the products: new arrays are slower
+        error = _dot(r, p)
+        for _ in range(cg_iters):
+            if error <= smallest:
+                break
+            self.product(p, q)   # p, and so x, get their mirror images
+            curvature = _dot(p, q)
+            if curvature <= 0:   # the numbers are too small
+                break
+            step = error / curvature
+            x += np.multiply(step, p, out=z)
+            r -= np.multiply(step, q, out=z)
+            np.divide(r, diagonal, out=z)
+            last, error = error, _dot(r, z)
+            p *= error / last
+            p += z
+
+        def add(b: slice) -> None:
+            chi[:, b] += self.bricks.around(x, b)
+        in_blocks(add, self.bricks.n)
+
+
+# ---- The surface ----
+
+class _Leaves(NamedTuple):
+    """Leaves of an octree where a function has a change of sign.
+
+    The finest ones first. Their lower corners and sizes are the ones on the
+    finest grid. ``values``: the function at their 8 corners (positive inside,
+    one value per corner whatever the leaf).
+    """
+
+    lower: np.ndarray
+    size: np.ndarray
+    values: np.ndarray
+
+
+def _crossings(
+    leaves: _Leaves, find: Callable[[np.ndarray], np.ndarray], axis: int,
+) -> tuple[np.ndarray, dict[int, list[tuple[np.ndarray, ...]]]]:
+    """Edges along an ``axis`` where the function changes its sign.
+
+    Returns the vertices on them, on the finest grid, and for the four faces
+    around every edge, by their normals: the lower corner of the face (a key),
+    the place of the vertex on its border, whether the border enters the inside
+    there, and the vertex in the loops of the leaves below and above the face.
+    See :func:`_surface`.
+    """
+    lower, size, values = leaves
+    # The edges: lower end, length, values. Each one once, from the finest leaf
+    # which has it.
+    low = np.flatnonzero(CORNERS[:, axis] == 0)
+    high = low + (4 >> axis)
+    leaf, edge = np.nonzero((values[:, low] > 0) != (values[:, high] > 0))
+    start = lower[leaf] + CORNERS[low[edge]] * size[leaf, None]
+    _, first = np.unique(encode(start), return_index=True)
+    leaf, edge, start = leaf[first], edge[first], start[first]
+    length = size[leaf]
+    va, vb = (values[leaf, end[edge]].astype(np.float64)
+              for end in (low, high))
+
+    # The four leaves around it, below and above along the axes b and c. An
+    # edge longer than one of them is not an edge of the octree: its parts are.
+    b, c = (axis + 1) % 3, (axis + 2) % 3
+    shift = np.zeros((4, 3), dtype=np.int64)
+    shift[:2, b] = shift[::2, c] = -1
+    cells = start[:, None] + shift
+    sizes = find(cells)
+    whole = np.all((sizes == 0) | (sizes >= length[:, None]), axis=1)
+    start, length, va, vb, cells, sizes = (
+        a[whole] for a in (start, length, va, vb, cells, sizes))
+    vertices = start.astype(np.float64)
+    vertices[:, axis] += length * va / (va - vb)
+
+    # The vertex in the loops of these leaves. A leaf which fills two of the
+    # quadrants around the edge has the place of the first one.
+    around = encode(cells & -sizes[..., None])
+    place = 4 * np.arange(len(start), dtype=np.int64)[:, None] + np.arange(4)
+    for q, other in ((1, 0), (2, 0), (3, 2), (3, 1)):
+        same = around[:, q] == around[:, other]
+        place[same, q] = place[same, other]
+    place[sizes == 0] = -1 << 60   # outside the domain: always negative
+
+    # The four faces. Seen from above, the edge is the bottom, right, top or
+    # left side of the face: its place on the border, counterclockwise from the
+    # lower left corner.
+    faces = {b: [], c: []}
+    for normal, below, above, begin, sign in (
+            (c, 2, 3, 0, 1), (b, 0, 2, 1, 1), (c, 0, 1, 3, -1),
+            (b, 1, 3, 4, -1)):
+        use = place[:, below] != place[:, above]   # else, the same leaf
+        s = sizes[use][:, [below, above]]
+        s = np.where(s.min(1) > 0, s.min(1), s.max(1))
+        lowest = cells[use, above] & -s[:, None]   # s is a power of two
+        faces[normal].append((
+            encode(lowest),
+            begin * s + sign * (start[use, axis] - lowest[:, axis]),
+            (va[use] <= 0) == (sign > 0),
+            place[use, below], place[use, above]))
+    return vertices, faces
+
+
+def _surface(
+    leaves: _Leaves, find: Callable[[np.ndarray], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Centroids and total weights of the samples per cell of a depth.
-
-    Only the cells of ``region`` (sorted keys) are kept when it is given.
-    """
-    keys = _encode(np.clip(np.floor(x * res).astype(np.int64), 0, res - 1),
-                   res)
-    if region is not None:
-        keep = _lookup(region, keys) >= 0
-        x, w, keys = x[keep], w[keep], keys[keep]
-    _, inv = np.unique(keys, return_inverse=True)
-    total = np.bincount(inv, w)
-    centroid = np.stack([np.bincount(inv, w * x[:, i]) for i in range(3)], 1)
-    return centroid / total[:, None], total
-
-
-class _Depth:
-    """Active nodes (sorted keys) and solved coefficients of one depth."""
-
-    def __init__(self, depth: int, node_keys: np.ndarray) -> None:
-        self.depth = depth
-        self.res = 1 << depth
-        self.keys = node_keys
-        self.coeffs = np.zeros(len(node_keys))
-        self.complete = len(node_keys) == (self.res + 1) ** 3
-
-    def evaluate(self, x: np.ndarray) -> np.ndarray:
-        """Value of this depth's part of the indicator function at ``x``."""
-        idx, values = _basis(x, self.res)
-        if not self.complete:
-            idx = _lookup(self.keys, idx)
-        return (np.where(idx >= 0, self.coeffs[idx], 0.0) * values).sum(1)
-
-
-def _evaluate(depths: list, x: np.ndarray) -> np.ndarray:
-    """Value of the indicator function (sum over ``depths``) at ``x``."""
-    out = np.zeros(len(x))
-    for dep in depths:
-        out += dep.evaluate(x)
-    return out
-
-
-def _stiffness(nodes: np.ndarray, offset: np.ndarray, res: int) -> np.ndarray:
-    """Entries ``<grad phi_n, grad phi_{n + offset}>`` of the stiffness matrix.
-
-    For the trilinear functions on the grid of spacing ``h = 1 / res``: tensor
-    products of the 1D mass and stiffness matrices, whose diagonal is halved on
-    the domain boundary (Neumann condition).
-    """
-    h = 1.0 / res
-    end = (nodes == 0) | (nodes == res)
-    m1 = np.where(offset == 0, np.where(end, 2.0, 4.0) * h / 6, h / 6)
-    k1 = np.where(offset == 0, np.where(end, 1.0, 2.0) / h, -1.0 / h)
-    return (k1[:, 0] * m1[:, 1] * m1[:, 2] + m1[:, 0] * k1[:, 1] * m1[:, 2] +
-            m1[:, 0] * m1[:, 1] * k1[:, 2])
-
-
-# it needs all of them: the data of the system, and the options of the solver
-def _solve_depth(  # noqa: PLR0913
-    dep: _Depth, coarser: _Depth | None, points: np.ndarray,
-    weights: np.ndarray, divergence: _Sparse, *, cg_tol: float, cg_iters: int,
-    boundary: Boundary,
-) -> _Depth:
-    """Solve for the coefficients of ``dep``.
-
-    With the screening ``points`` (cell centroids) and ``weights`` of the
-    depth, given ``coarser``: the indicator function of the coarser depths, as
-    a trilinear function of the previous depth (``None`` for depth 0). Returns
-    the indicator function up to this depth, on the nodes around the active
-    ones.
-    """
-    res, keys = dep.res, dep.keys
-    n = len(keys)
-    nodes = _decode(keys, res + 1)
-    ring = _dilate(nodes, res + 1, range(-1, 2))
-    chi_ring = np.zeros(len(ring)) if coarser is None else \
-        coarser.evaluate(_decode(ring, res + 1) / res)
-    in_ring = _lookup(ring, keys)
-    active = -np.ones(len(ring), dtype=np.int32)
-    active[in_ring] = np.arange(n)
-
-    # A row of the matrix has 27 entries, for a node and its neighbours. The
-    # matrix is most of the memory: it is written once, in the arrays of the
-    # CSR matrix, and never copied. First the stiffness, with the gradient
-    # term of the coarser solution; only the nodes on the domain boundary miss
-    # neighbours or have other stencil values.
-    cols = np.empty((n, len(_OFFSETS)), dtype=np.int32)
-    vals = np.empty((n, len(_OFFSETS)))
-    rhs = np.zeros(n)
-    edge = np.flatnonzero(np.any((nodes == 0) | (nodes == res), axis=1))
-    for o, offset in enumerate(_OFFSETS):
-        if offset[2] == -1:
-            # The ring holds whole z-runs: one lookup for the three offsets
-            # (dx, dy, -1 / 0 / 1), whose keys are consecutive.
-            middle = _lookup(ring, keys + _encode(offset, res + 1) + 1)
-        neighbour = middle + offset[2]
-        k = np.full(n, _stiffness(np.ones((1, 3)), offset, res)[0])
-        k[edge] = _stiffness(nodes[edge], offset, res)
-        moved = nodes[edge] + offset
-        outside = edge[np.any((moved < 0) | (moved > res), axis=1)]
-        neighbour[outside] = k[outside] = 0   # none: any node, times zero
-        rhs -= k * chi_ring[neighbour]
-        cols[:, o], vals[:, o] = active[neighbour], k
-
-    # Divergence of the normal field <grad phi_n, V> (given on the nodes).
-    idx = _lookup(keys, divergence[0])
-    rhs += np.bincount(idx[idx >= 0], divergence[1][idx >= 0], minlength=n)
-
-    # Screening targets, and the screening matrix: its entries are between the
-    # corners of a cell, which are neighbours.
-    corners, values = _basis(points, res)
-    idx = _lookup(keys, corners)
-    # a check of this code, not of the input: it always holds
-    covered = np.all(idx >= 0)
-    assert covered, "samples not covered by the active nodes"  # noqa: S101
-    chi = 0.0 if coarser is None else coarser.evaluate(points)
-    target = (weights * (0.5 - chi))[:, None] * values
-    rhs += np.bincount(idx.ravel(), target.ravel(), minlength=n)
-    for i, corner in enumerate(_CORNERS):
-        for j, other in enumerate(_CORNERS):
-            o = _encode(other - corner + 1, 3)   # the place in _OFFSETS
-            np.add.at(vals[:, o], idx[:, i],
-                      weights * values[:, i] * values[:, j])
-
-    # The entries without an active neighbour stay in the matrix, as zeros.
-    vals *= cols >= 0
-    np.maximum(cols, 0, out=cols)
-    if boundary == "dirichlet":
-        # Zero at the nodes on the domain boundary: the conjugate gradients
-        # start from zeros, and with rows of zeros these stay.
-        vals[edge] = rhs[edge] = 0
-    matrix = sps.csr_matrix((
-        vals.ravel(), cols.ravel(),
-        np.arange(0, vals.size + 1, len(_OFFSETS))), shape=(n, n))
-    diag = vals[:, len(_OFFSETS) // 2]   # the offset (0, 0, 0)
-    precond = sps.diags(1.0 / np.where(diag > 0, diag, 1.0))
-    dep.coeffs, _ = cg(
-        matrix, rhs, rtol=cg_tol, maxiter=cg_iters, M=precond)
-    total = _Depth(dep.depth, ring)
-    total.coeffs = chi_ring
-    total.coeffs[in_ring] += dep.coeffs
-    return total
-
-
-def _find_leaves(leaves: dict, cells: np.ndarray) -> tuple[np.ndarray, ...]:
-    """Leaves of an octree which hold the ``cells`` of the finest grid.
-
-    Returns their number, counted through ``leaves`` (as :func:`_surface`; -1
-    outside the domain), and their size in cells of the finest grid (0 there).
-    """
-    finest = max(leaves)
-    first = np.cumsum([0, *(len(keys) for keys in leaves.values())])
-    first_leaf = dict(zip(leaves, first[:-1], strict=True))
-    number = np.full(cells.shape[:-1], -1, dtype=np.int64)
-    size = np.zeros(cells.shape[:-1], dtype=np.int64)
-    left = np.nonzero(np.all((cells >= 0) & (cells < 1 << finest), axis=-1))
-    for d in sorted(leaves, reverse=True):
-        index = _lookup(
-            leaves[d], _encode(cells[left] >> (finest - d), 1 << d))
-        found = tuple(a[index >= 0] for a in left)
-        number[found] = first_leaf[d] + index[index >= 0]
-        size[found] = 1 << (finest - d)
-        left = tuple(a[index < 0] for a in left)
-    return number, size
-
-
-def _surface(leaves: dict, values: dict) -> tuple[np.ndarray, np.ndarray]:
     """Zero set of a function given at the corners of the leaves of an octree.
 
     Without cracks between leaves of different depths (as PoissonRecon; Kazhdan
     et al., "Unconstrained Isosurface Extraction on Arbitrary Octrees", 2007).
-
-    ``leaves[d]``: the sorted keys of the leaves of depth ``d``; ``values[d]``:
-    the function at their 8 corners (positive inside, one value per corner
-    whatever the leaf). Returns the vertices, in the unit cube, and triangles.
+    ``find`` gives the size of the leaves which hold some cells of the finest
+    grid, 0 outside the domain.
 
     * A vertex on every edge with a change of sign. Where leaves of several
       depths meet, the edges are the ones of the finest.
@@ -485,282 +397,359 @@ def _surface(leaves: dict, values: dict) -> tuple[np.ndarray, np.ndarray]:
       the next one, where it leaves it. Both leaves get the same segments,
       whatever their depths: there are no cracks.
     * The segments of a leaf form closed loops, filled by :func:`_fill`.
+
+    Returns the vertices, on the finest grid, and the links of the loops. The
+    place ``4 v + q`` stands for the vertex ``v`` in the loop of the leaf in
+    the quadrant ``q`` around its edge; its link is the next place of the loop
+    (itself: in no loop).
     """
-    finest = max(leaves)
-    res = 1 << finest
+    # the edges along x, y and z, in a thread each
+    vertices, faces = zip(*in_blocks(
+        lambda s: _crossings(leaves, find, s.start), 3, 1), strict=True)
+    first = np.cumsum([0, *(len(v) for v in vertices)])
+    links = np.arange(4 * first[-1])
 
-    # The leaves with a change of sign, the finest ones first: the keys of
-    # their corners on the finest grid, their size and values.
-    nodes, sizes, corners = [], [], []
-    for d in sorted(leaves, reverse=True):
-        inside = values[d] > 0
-        crossed = inside.any(1) & ~inside.all(1)
-        nodes.append(_encode((_decode(
-            leaves[d][crossed], 1 << d)[:, None] + _CORNERS) << (finest - d),
-            res + 1))
-        sizes.append(np.full(len(nodes[-1]), 1 << (finest - d)))
-        corners.append(values[d][crossed])
-    nodes, sizes, corners = (
-        np.concatenate(a) for a in (nodes, sizes, corners))
-
-    vertices, borders, count = [], [], 0
-    for axis in range(3):
-        # The edges with a change of sign: lower end, length, values.
-        low = np.flatnonzero(_CORNERS[:, axis] == 0)
-        high = low + (1 << axis)
-        leaf, edge = np.nonzero(
-            (corners[:, low] > 0) != (corners[:, high] > 0))
-        key, first = np.unique(nodes[leaf, low[edge]], return_index=True)
-        leaf, edge = leaf[first], edge[first]
-        start, length = _decode(key, res + 1), sizes[leaf]
-        va, vb = corners[leaf, low[edge]], corners[leaf, high[edge]]
-
-        # The four leaves around it. An edge longer than one of them is not
-        # an edge of the octree: its parts are.
-        b, c = (axis + 1) % 3, (axis + 2) % 3
-        shift = np.zeros((2, 2, 3), dtype=np.int64)
-        shift[0, :, b] = shift[:, 0, c] = -1
-        cells = start[:, None, None] + shift
-        around, size = _find_leaves(leaves, cells)
-        whole = np.all((size == 0) | (size >= length[:, None, None]), (1, 2))
-        start, length, va, vb, cells, around, size = (
-            a[whole] for a in (start, length, va, vb, cells, around, size))
-        number = count + np.arange(len(start))
-        count += len(start)
-        vertex = start.astype(np.float64)
-        vertex[:, axis] += length * va / (va - vb)
-        vertices.append(vertex / res)
-
-        # The four faces around it. Seen from above, the edge is the bottom,
-        # right, top or left side of the face: its place on the border,
-        # counterclockwise from the lower left corner.
-        for normal, side, begin, sign in (
-                (c, 1, 0, 1), (b, 0, 1, 1), (c, 0, 3, -1), (b, 1, 4, -1)):
-            pair = np.s_[:, side] if normal == c else np.s_[:, :, side]
-            below, above = around[pair].T
-            use = below != above   # else, not a face but the same leaf
-            s = size[pair][use]
-            s = np.where(s.min(1) > 0, s.min(1), s.max(1))
-            face = cells[pair][use, 1] // s[:, None] * s[:, None]
-            borders.append(np.stack([
-                _encode(face, res + 1) * 3 + normal,
-                begin * s + sign * (start[use, axis] - face[:, axis]),
-                (va[use] <= 0) == (sign > 0),
-                number[use], below[use], above[use]]))
-
-    # The segments: from the vertices where the border enters the inside to
-    # the next ones.
-    face, place, enters, vertex, below, above = np.concatenate(borders, 1)
-    order = np.lexsort((place, face))
-    face, enters, vertex, below, above = (
-        a[order] for a in (face, enters, vertex, below, above))
-    first = np.flatnonzero(np.diff(face, prepend=-1))
-    following = np.arange(1, len(face) + 1)
-    following[np.append(first, len(face))[1:] - 1] = first
-    enters = np.flatnonzero(enters)
-    u, v = vertex[enters], vertex[following[enters]]
-
-    # Outward for the leaf below the face, reversed for the one above.
-    leaf = np.concatenate([below[enters], above[enters]])
-    u, v = np.concatenate([u, v]), np.concatenate([v, u])
-    kept = leaf >= 0
-    return _fill(np.concatenate(vertices), u[kept], v[kept], leaf[kept])
+    def connect(normal: slice) -> None:
+        """Take the segments on the faces with a normal along this axis."""
+        parts = [
+            (*on_face, below + 4 * number, above + 4 * number)
+            for number, tables in zip(first[:-1], faces, strict=True)
+            for *on_face, below, above in tables.get(normal.start, ())]
+        face, along, enters, below, above = map(
+            np.concatenate, zip(*parts, strict=True))
+        order = np.lexsort((along, face))
+        face, enters, below, above = (
+            a[order] for a in (face, enters, below, above))
+        # from the vertices where the border enters the inside to the next ones
+        start = np.flatnonzero(np.diff(face, prepend=-1))
+        following = np.arange(1, len(face) + 1)
+        following[np.append(start, len(face))[1:] - 1] = start
+        enters = np.flatnonzero(enters)
+        following = following[enters]
+        # outward for the leaf below the face, reversed for the one above
+        for u, v in ((below[enters], below[following]),
+                     (above[following], above[enters])):
+            links[u[u >= 0]] = v[u >= 0]
+    in_blocks(connect, 3, 1)
+    return np.concatenate(vertices), links
 
 
 def _fill(
-    vertices: np.ndarray, u: np.ndarray, v: np.ndarray, leaf: np.ndarray,
+    vertices: np.ndarray, links: np.ndarray, *, fewer_triangles: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fill the closed loops formed, in every leaf, by segments.
+    """Fill the loops of :func:`_surface` with triangles.
 
-    The segments go from the vertices ``u`` to ``v``. A loop is filled with
-    triangles around its centre, a new vertex. Returns all the vertices, the
-    new ones at the end, and the triangles ``(u, v, centre)``.
+    Around the centre of a loop, a new vertex. With ``fewer_triangles``, about
+    half as many: from the vertex which is the nearest to the centre. Except
+    where a diagonal of the loop would lie in a face of the leaf: the leaf on
+    the other side of it could have the same diagonal, and this edge would have
+    four triangles. Returns all the vertices, and the triangles.
     """
-    # a segment is followed by the one of the leaf which starts at its end
-    n = len(leaf)
-    start = leaf * len(vertices) + u
-    order = np.argsort(start)
-    following = order[np.searchsorted(
-        start, leaf * len(vertices) + v, sorter=order)]
-    loop = connected_components(sps.csr_matrix(
-        (np.ones(n), following, np.arange(n + 1)), shape=(n, n)))[1]
-    length = np.bincount(loop)
-
-    # Two segments go along an edge and back: nothing to fill. Three are not
-    # merged into one triangle: every face votes in the normal update of iPSR,
-    # and with fewer, larger faces it converged later on noisy points.
+    loop = connected_components(
+        _rows(links[:, None], np.ones(len(links)), len(links)),
+        connection="strong")[1]
+    # Two segments go along an edge and back: nothing to fill. Around the
+    # centre, three give three triangles and not one: every face votes in the
+    # normal update of iPSR, and with fewer, larger faces it converged later on
+    # noisy points.
     smallest = 3
-    kept = length >= smallest
-    centre = np.stack([np.bincount(loop, vertices[u, i])
-                       for i in range(3)], 1)[kept] / length[kept, None]
-    number = len(vertices) + np.cumsum(kept) - 1
-    return np.concatenate([vertices, centre]), \
-        np.stack([u, v, number[loop]], 1)[kept[loop]]
+    kept = np.bincount(loop) >= smallest
+    place = np.flatnonzero(kept[loop])
+    loop = (np.cumsum(kept) - 1)[loop[place]]
+    u, v = place // 4, links[place] // 4
+    x = vertices[u]
+    centre = np.stack([np.bincount(loop, x[:, i]) for i in range(3)], 1) / \
+        np.bincount(loop)[:, None]
+    if not fewer_triangles:
+        return np.concatenate([vertices, centre]), \
+            np.stack([u, v, len(vertices) + loop], 1)
 
-
-def _fewer_triangles(
-    vertices: np.ndarray, triangles: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fill the loops of :func:`_fill` with about half as many triangles.
-
-    From the vertex of a loop which is the nearest to its centre, and not
-    around the centre. Except where a diagonal of the loop would lie in a face
-    of the leaf: the leaf on the other side of it could have the same diagonal,
-    and this edge would have four triangles.
-    """
-    u, v, centre = triangles.T
-    first = centre.min(initial=len(vertices))   # the centres are at the end
-    loop = centre - first
-    order = np.lexsort((
-        np.linalg.norm(vertices[u] - vertices[centre], axis=1), loop))
-    nearest = order[np.flatnonzero(np.diff(loop[order], prepend=-1))]
+    distance = np.linalg.norm(x - centre[loop], axis=1)
+    least = np.full(len(centre), np.inf)
+    np.minimum.at(least, loop, distance)
+    nearest = np.zeros(len(centre), dtype=np.int64)
+    at = np.flatnonzero(distance == least[loop])
+    nearest[loop[at]] = at
     start, second = u[nearest][loop], v[nearest][loop]
-
     # a triangle for every segment which does not touch the start; the
     # diagonals are the sides of these triangles which are not in the loop
     kept = (u != start) & (v != start)
-    flat = kept & (u != second) & np.any(
-        vertices[u] == vertices[start], axis=1)
-    around = np.zeros(len(vertices) - first, dtype=bool)
+    flat = np.flatnonzero(kept & (u != second))
+    flat = flat[np.any(x[flat] == vertices[start[flat]], axis=1)]
+    around = np.zeros(len(centre), dtype=bool)
     around[loop[flat]] = True
-    number = first + np.cumsum(around) - 1
+    number = len(vertices) + np.cumsum(around) - 1
     third = np.where(around[loop], number[loop], start)
-    return np.concatenate([vertices[:first], vertices[first:][around]]), \
-        np.stack([u, v, third], 1)[kept | around[loop]]
+    kept |= around[loop]
+    return np.concatenate([vertices, centre[around]]), \
+        np.stack([a[kept] for a in (u, v, third)], 1)
 
 
-def _leaves(
-    keys: list[np.ndarray], regions: Sequence[np.ndarray], base: int,
-) -> tuple[dict, dict, dict]:
-    """Leaves of the octree, with values on the nodes ``keys[d]``.
+# ---- The reconstruction ----
 
-    Its cells of depth ``d`` are ``regions[d]`` (all of them up to ``base``).
-    Returns the sorted keys of the leaves for every depth, the index of the
-    node at each of their 8 corners, and the nodes which every depth
-    ``d > base`` shares with the coarser one: their indices in both.
+class _Problem:
+    """The reconstruction of some points, for any normals.
+
+    Everything of :func:`poisson_reconstruction` which depends only on the
+    positions of the points: the samples and their density, the octree, and the
+    linear systems of all the depths.
     """
-    finest = len(keys) - 1
-    shared = {}
-    for d in range(finest, base, -1):
-        ijk = _decode(keys[d], (1 << d) + 1)
-        fine = np.flatnonzero(np.all(ijk % 2 == 0, axis=1))
-        coarse = _lookup(keys[d - 1],
-                         _encode(ijk[fine] // 2, (1 << d) // 2 + 1))
-        shared[d] = fine[coarse >= 0], coarse[coarse >= 0]
 
-    leaves, corners = {}, {}
-    cells = regions[base]
-    for d in range(base, finest + 1):
-        r = 1 << d
-        if d < finest:   # split where the next depth has cells
-            split = np.isin(cells, _encode(
-                _decode(regions[d + 1], 2 * r) // 2, r))
-            children = _decode(cells[split], r)[:, None] * 2 + _CORNERS
-            children = np.sort(_encode(children, 2 * r), axis=None)
-            cells = cells[~split]
-        # corners 4..7 are above corners 0..3: the next keys
-        idx = _lookup(keys[d], _encode(
-            _decode(cells, r), r + 1)[:, None] + _encode(_CORNERS[:4], r + 1))
-        leaves[d] = cells
-        corners[d] = np.concatenate([idx, idx + 1], 1)
-        if d < finest:
-            cells = children
-    return leaves, corners, shared
+    # the options of poisson_reconstruction
+    def __init__(  # noqa: PLR0913
+        self, points: np.ndarray, *, depth: int, full_depth: int,
+        samples_per_node: float, point_weight: float, scale: float,
+        k_area: int, boundary: Boundary,
+    ) -> None:
+        if boundary not in ("neumann", "dirichlet"):
+            error_message = f"Unknown boundary: {boundary}"
+            raise ValueError(error_message)
 
+        # Map the points into the unit cube.
+        low, high = points.min(0), points.max(0)
+        self.size = (high - low).max() * scale
+        self.origin = (low + high) / 2 - self.size / 2
+        x = (points - self.origin) / self.size
 
-def _extract(
-    totals: list[_Depth], octree: tuple[dict, dict, dict], iso: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Iso-surface of the indicator function on the leaves of the ``octree``.
+        # Area of each sample from its k nearest neighbours (sampling density).
+        self.tree = cKDTree(x)
+        self.k = min(k_area, len(x) - 1)
+        area = np.pi / self.k * self.tree.query(
+            x, [self.k + 1], workers=-1)[0][:, 0] ** 2 \
+            if self.k > 0 else np.ones(len(x))
 
-    ``octree``: from :func:`_leaves`. ``totals[d]``: the function up to depth
-    ``d``, around its active nodes.
-    """
-    leaves, corners, shared = octree
-    # The whole function at the nodes of every depth: the finer depths only
-    # change the nodes which they share.
-    nodal = [total.coeffs - iso for total in totals]
-    for d, (fine, coarse) in shared.items():
-        nodal[d - 1][coarse] = nodal[d][fine]
-    return _surface(leaves, {d: nodal[d][corners[d]] for d in leaves})
+        depth = min(depth, 20)   # there are no keys for deeper cells
 
+        # Merge the points falling in the same finest cell (as PoissonRecon).
+        # In the order of the keys, the samples in a cell of any depth follow
+        # each other.
+        key = _morton(_cells(x, 1 << depth), depth)
+        self.order = np.argsort(key, kind="stable")
+        key = key[self.order]
+        self.start = np.flatnonzero(np.diff(key, prepend=-1))
+        count = np.diff(self.start, append=len(x))
+        key = key[self.start]
+        self.group = np.empty(len(x), dtype=np.int64)
+        self.group[self.order] = np.repeat(np.arange(len(count)), count)
+        self.count = count.astype(np.float64)
+        self.samples = self.sums(x) / count[:, None]
+        # times samples_per_node: ``area / count`` is the area of a cell which
+        # holds that many points
+        self.area = samples_per_node * self.sums(area)
 
-def _active(
-    samples: np.ndarray, top: np.ndarray, d: int, full_depth: int, *,
-    fewer_cells: bool,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
-    """Cells and nodes of depth ``d`` of the octree.
+        # Splatting depth: where a cell holds samples_per_node samples, split
+        # between the two nearest depths; no refinement beyond it.
+        level = np.clip(-np.log(np.maximum(self.area / count, 1e-99)) /
+                        np.log(4), 0, depth)
+        top = np.ceil(level).astype(np.int64)
+        part = 1 - (top - level)
+        self.finest = max(int(top.max()), 1)
+        self.full_depth = min(max(full_depth, 1), self.finest)
 
-    Returns three arrays of sorted keys:
+        screen = point_weight * samples_per_node * area.mean()
+        self.bricks, self.splats, self.systems = [], [], []
+        for d in range(self.finest + 1):
+            # the cells with samples which refine to this depth (None: a
+            # complete grid)
+            cells = None if d <= self.full_depth else \
+                _cells(self.samples[top >= d], 1 << d)
+            bricks = Bricks(
+                d, cells, self.bricks[-1] if d else None, boundary)
+            index = np.flatnonzero((top == d) | (top == d + 1))
+            self.splats.append((index, _splats(
+                bricks, self.samples[index],
+                np.where(top == d, part, 1 - part)[index])))
+            centroid, weight = self._gather(key >> 3 * (depth - d))
+            free = None
+            if cells is not None:
+                region, free = bricks.active(cells)
+                held = region.reshape(-1)[
+                    bricks.place(_cells(centroid, bricks.res))] > 0
+                centroid, weight = centroid[held], weight[held]
+            self.systems.append(_System(
+                bricks, centroid, screen * bricks.res * weight, free))
+            self.bricks.append(bricks)
+            # the octree: the next depth has the cells near its samples
+            if self.full_depth <= d < self.finest:
+                bricks.split(_cells(self.samples[top > d], bricks.res))
 
-    * the cells: all of them up to ``full_depth``, then the ones within two
-      cells of a sample refined to the depth, ``top`` (within one cell at the
-      finest depth with ``fewer_cells``);
-    * the cells of the coarser depth whose normal field the right-hand side
-      needs, one parent cell farther (None: all of them);
-    * the nodes, which are the corners of the cells.
-    """
-    r = 1 << d
-    if d <= full_depth:
-        return (np.arange(r ** 3, dtype=np.int64), None,
-                np.arange((r + 1) ** 3, dtype=np.int64))
-    occupied = np.clip(np.floor(samples[top >= d] * r), 0, r - 1)
-    near = 1 if fewer_cells and d == top.max() else 2
-    region = _dilate(occupied, r, range(-near, near + 1))
-    feed = _dilate(occupied // 2, r // 2 + 1, range(-near - 1, near + 2))
-    return region, feed, _dilate(_decode(region, r), r + 1, (0, 1))
+        # Every sample gets the value of the finest depth which reaches it.
+        self.at_samples, left = [], np.arange(len(self.samples))
+        for d in range(self.finest, -1, -1):
+            bricks = self.bricks[d]
+            brick, *hats = _hats(bricks, self.samples[left])
+            held = brick < bricks.n
+            self.at_samples.append((left[held], _interpolation(
+                bricks, brick[held], *(a[held] for a in hats))))
+            left = left[~held]
 
+    def sums(self, values: np.ndarray) -> np.ndarray:
+        """Sum the ``values`` of the points of every sample."""
+        return np.add.reduceat(values[self.order], self.start)
 
-def _right_hand_side(
-    samples: np.ndarray, inward: np.ndarray, level: np.ndarray,
-    nodes: Sequence[np.ndarray], feed: Sequence[np.ndarray | None],
-) -> list[_Sparse]:
-    """``<grad phi, V>`` for the active ``nodes`` of every depth.
+    def _gather(self, key: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Centroids and total weights of the samples with the same ``key``."""
+        start = np.flatnonzero(np.diff(key, prepend=-1))
+        weight = np.add.reduceat(self.count, start)
+        total = np.add.reduceat(self.count[:, None] * self.samples, start)
+        return total / weight[:, None], weight
 
-    The normal field is the sum of the quadratic splats of every depth: the
-    ``inward`` normals (times the areas) of the ``samples``, split between the
-    two depths around ``level``. The right-hand side of depth d adds the
-    projection of the splats of finer depths (restricted depth by depth) and of
-    the coarser ones (refined depth by depth, only on the cells ``feed`` near
-    the active ones). Both are exact, except at the border of the domain, where
-    the refinement drops the splines of the cells outside.
-    """
-    finest = len(nodes) - 1
-    top = np.maximum(np.ceil(level).astype(np.int64), 0)
-    frac = np.where(top > 0, 1 - (top - level), 1.0)
-    splats = []
-    for d in range(finest + 1):
-        here = np.concatenate([top == d, top == d + 1])
-        weight = np.concatenate([frac, 1 - frac])[here]
-        splats.append(_splat(
-            np.concatenate([samples, samples])[here],
-            np.concatenate([inward, inward])[here] * weight[:, None], d))
-    divergence = [None] * (finest + 1)
-    for d in range(finest, -1, -1):
-        part = _divergence(*splats[d], 1 << d)
-        if d < finest:
-            finer = _restrict(*divergence[d + 1], 1 << d)
-            part = _merge(np.concatenate([part[0], finer[0]]),
-                          np.concatenate([part[1], finer[1]]))
-        divergence[d] = part
-    shifts, weights = _REFINE
-    field = splats[0]
-    for d in range(1, finest + 1):
-        r = 1 << d
-        if feed[d] is not None:
-            keep = _lookup(feed[d], field[0]) >= 0
-            field = field[0][keep], field[1][keep]
-        field = _encode(_decode(field[0], r // 2 + 1), r + 1), field[1]
-        part = _divergence(*field, r, refine=True, nodes=nodes[d])
-        divergence[d] = _merge(np.concatenate([divergence[d][0], part[0]]),
-                               np.concatenate([divergence[d][1], part[1]]))
-        if d < finest:
-            for axis in range(3):
-                field = _convolve(*field, r + 1, axis, shifts=shifts,
-                                  weights=weights, size=r, refine=True)
-            field = _merge(np.concatenate([field[0], splats[d][0]]),
-                           np.concatenate([field[1], splats[d][1]]))
-    return divergence
+    def _divergence(
+        self, d: int, inward: np.ndarray, coarser: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """``<grad phi, V>`` at the nodes of a depth, without the finer splats.
+
+        ``coarser``: the normal field up to the depth before, at the cells
+        -2 .. 8 around its bricks. Returns the part of the splats of the depth
+        alone, the one with the coarser splats too, and the field for the next
+        depth (None after the finest).
+        """
+        bricks, (index, matrix) = self.bricks[d], self.splats[d]
+        # x, y and z, in a thread each
+        splats = np.concatenate(in_blocks(
+            lambda a: matrix @ inward[index, a.start].astype(np.float32),
+            3, 1)).reshape(3 * NODES, -1)
+        # h = 1 / res is the spacing: h^3 (volume) / h (one derivative)
+        divergence = DIVERGENCE * np.float32(1 / bricks.res ** 2)
+        own, whole = bricks.zeros(), bricks.zeros()
+        field = None if d == self.finest else np.empty(
+            (DIVERGENCE.shape[1], bricks.n), dtype=np.float32)
+
+        def block(b: slice) -> None:
+            v = bricks.around(splats, b)
+            own[:, b] = divergence @ v
+            if coarser is not None:
+                v += REFINE @ bricks.under(coarser, b)
+            whole[:, b] = divergence @ v
+            if field is not None:
+                field[:, b] = v
+        in_blocks(block, bricks.n, 64)
+        if field is not None:   # no splines of cells outside the domain
+            field.reshape(3, -1)[:, bricks.beyond] = 0
+        return own, whole, field
+
+    def right_hand_sides(self, inward: np.ndarray) -> list[np.ndarray]:
+        """``<grad phi, V>`` at the nodes of every depth.
+
+        The normal field is the sum of the quadratic splats of every depth: the
+        ``inward`` normals (times the areas) of the samples, split between the
+        two depths around their splatting depth. The right-hand side of depth d
+        has the projection of the splats of the coarser depths (refined depth
+        by depth) and of the finer ones (restricted depth by depth). Both are
+        exact, except at the border: the splats have no splines of cells
+        outside the domain, and the refined ones are dropped before the next
+        depth.
+        """
+        own, whole, field = [], [], None
+        for d in range(self.finest + 1):
+            part, total, field = self._divergence(d, inward, field)
+            own.append(part)
+            whole.append(total)
+        finer = 0
+        for d in range(self.finest, 0, -1):
+            finer = self.bricks[d].restrict(own.pop() + finer)
+            whole[d - 1] += finer
+        for bricks, values in zip(self.bricks, whole, strict=True):
+            bricks.fold(values)
+        return whole
+
+    def solve(
+        self, normals: np.ndarray, cg_tol: float, cg_iters: int,
+    ) -> list[np.ndarray]:
+        """Solve for the outward ``normals`` of the samples.
+
+        Returns the indicator function: for every depth, the sum of the depths
+        up to it at the nodes -1 .. 8 around its bricks. ``iso`` is its average
+        at the samples. The surface is ``inside_out`` when the function is
+        above it at the corners of the domain (Neumann boundary conditions
+        leave the global sign of the normals free).
+        """
+        whole = self.right_hand_sides(-normals * self.area[:, None])
+        totals = []
+        for bricks, system, rhs in zip(
+                self.bricks, self.systems, whole, strict=True):
+            total = bricks.prolong(totals[-1]) if totals else \
+                np.zeros((AROUND, bricks.n), dtype=np.float32)
+            system.solve(rhs, total, cg_tol, cg_iters)
+            totals.append(total)
+        chi = np.empty(len(self.samples))
+        for (index, matrix), total in zip(
+                self.at_samples, reversed(totals), strict=True):
+            chi[index] = matrix @ total.reshape(-1)
+        self.iso = np.average(chi, weights=self.count)
+        bricks, total = self.bricks[self.full_depth], totals[self.full_depth]
+        corners = _interpolation(bricks, *_hats(
+            bricks, CORNERS.astype(np.float64))) @ total.reshape(-1)
+        self.inside_out = corners.mean() > self.iso
+        return totals
+
+    def _leaf_sizes(self, cells: np.ndarray) -> np.ndarray:
+        """Size of the leaves of the octree which hold ``cells``.
+
+        Both on the finest grid; 0 outside the domain.
+        """
+        sizes = np.zeros(cells.shape[:-1], dtype=np.int64)
+        left = np.nonzero(np.all(
+            (cells >= 0) & (cells < 1 << self.finest), axis=-1))
+        cells = cells[left]
+        for d in range(self.finest, self.full_depth, -1):
+            held = self.bricks[d - 1].is_split(cells >> (self.finest - d + 1))
+            sizes[tuple(i[held] for i in left)] = 1 << (self.finest - d)
+            left, cells = tuple(i[~held] for i in left), cells[~held]
+        sizes[left] = 1 << (self.finest - self.full_depth)
+        return sizes
+
+    def _crossed(
+        self, d: int, total: np.ndarray, finer: np.ndarray | None,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Leaves of a depth where the indicator function crosses zero.
+
+        ``total``: the function around the bricks; at the nodes which it shares
+        with the next depth it gets the values of that one, ``finer`` (None:
+        it is the finest). Returns the arrays of :class:`_Leaves`, in parts.
+        """
+        bricks = self.bricks[d]
+        if finer is not None:
+            fine, shared = self.bricks[d + 1], cube(range(4))
+            total[place_around(shared[:, None] + 4 * CORNERS[fine.octant]),
+                  fine.parent] = finer[place_around(2 * shared)]
+            bricks.exchange(total)
+        corners = place_around(cube(range(9))).reshape(9, 9, 9)
+        size = 1 << (self.finest - d)
+
+        def block(b: slice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            # the number of the corners of every cell which are inside
+            inside = (total[:, b] > 0).astype(np.int8)[corners]
+            inside = inside[1:] + inside[:-1]
+            inside = inside[:, 1:] + inside[:, :-1]
+            inside = inside[:, :, 1:] + inside[:, :, :-1]
+            *local, brick = np.nonzero(
+                (inside > 0) & (inside < len(CORNERS)))
+            local, brick = np.stack(local, -1), brick + b.start
+            lower = (local + 8 * bricks.ijk[brick]) * size
+            sizes = self._leaf_sizes(lower)
+            kept = sizes == size
+            return lower[kept], sizes[kept], total[
+                place_around(local[kept, None] + CORNERS), brick[kept, None]]
+        return in_blocks(block, bricks.n)
+
+    def surface(
+        self, totals: list[np.ndarray], *, fewer_triangles: bool,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Iso-surface of a solution, on the leaves of the octree.
+
+        The depths which are used are taken out of the list ``totals``: less
+        memory. Returns the vertices, in the unit cube, and the triangles.
+        """
+        parts, finer = [], None
+        for d in range(self.finest, self.full_depth - 1, -1):
+            total = totals.pop() - np.float32(self.iso)
+            parts += self._crossed(d, total, finer)
+            finer = total
+        leaves = _Leaves(*map(np.concatenate, zip(*parts, strict=True)))
+        vertices, triangles = _fill(*_surface(leaves, self._leaf_sizes),
+                                    fewer_triangles=fewer_triangles)
+        return vertices / (1 << self.finest), triangles
 
 
 # every option of the method is a parameter, given by its name
@@ -778,7 +767,6 @@ def poisson_reconstruction(  # noqa: PLR0913
     cg_iters: int = 100,
     boundary: Boundary = "dirichlet",
     densities: bool = True,
-    fewer_cells: bool = False,
     fewer_triangles: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Screened Poisson surface reconstruction of an oriented point cloud.
@@ -790,8 +778,9 @@ def poisson_reconstruction(  # noqa: PLR0913
     normals : np.ndarray
         ``(n, 3)`` outward normals (need not be unit length)
     depth : int, optional
-        Maximum octree depth (grid of at most ``2^depth`` cells per axis),
-        by default 8. As in PoissonRecon, sparse regions stop refining earlier.
+        Maximum octree depth (grid of at most ``2^depth`` cells per axis), by
+        default 8; more than 20 counts as 20. As in PoissonRecon, sparse
+        regions stop refining earlier.
     full_depth : int, optional
         Depths up to this one are complete grids, by default 5
     samples_per_node : float, optional
@@ -806,9 +795,9 @@ def poisson_reconstruction(  # noqa: PLR0913
     k_area : int, optional
         Neighbours used to estimate the area of each sample, by default 16
     cg_tol, cg_iters : float, int, optional
-        Relative tolerance and maximum iterations of the conjugate gradient
-        solve of every depth (PoissonRecon also solves approximately, with 8
-        Gauss-Seidel sweeps per depth)
+        Relative tolerance (at least 1e-5) and maximum iterations of the
+        conjugate gradient solve of every depth (PoissonRecon also solves
+        approximately, with 8 Gauss-Seidel sweeps per depth)
     boundary : {"dirichlet", "neumann"}, optional
         Boundary condition of the indicator function on the reconstruction
         cube, by default "dirichlet" (zero, as iPSR: the surface is closed, and
@@ -819,11 +808,6 @@ def poisson_reconstruction(  # noqa: PLR0913
         terrain
     densities : bool, optional
         Compute the density at the vertices, by default True
-    fewer_cells : bool, optional
-        Keep the octree cells within one cell of the samples at the finest
-        depth (which has most of the cells), by default False (two, as at the
-        other depths): less time and memory where the samples are dense, a
-        little less accurate where they are sparse
     fewer_triangles : bool, optional
         Fill the polygons of the surface from one of their vertices, by default
         True. False fills them around their centre, with about twice as many
@@ -839,86 +823,44 @@ def poisson_reconstruction(  # noqa: PLR0913
 
     """
     points = np.asarray(points, dtype=np.float64)
-    # a normal which is not finite counts as a null one: no direction
     normals = np.asarray(normals, dtype=np.float64)
+    if len(normals) != len(points):
+        error_message = f"{len(points)} points, but {len(normals)} normals"
+        raise ValueError(error_message)
+    # a normal which is not finite counts as a null one: no direction
     normals = np.where(
         np.isfinite(normals).all(1, keepdims=True), normals, 0.0)
     if not normals.any():
         error_message = "all the normals are zero or not finite"
         raise ValueError(error_message)
-    if boundary not in ("neumann", "dirichlet"):
-        error_message = f"Unknown boundary: {boundary}"
-        raise ValueError(error_message)
+    # only the directions count: the largest component of each becomes one,
+    # the squares of very short or long ones would be zero or infinite
+    largest = np.abs(normals).max(1, keepdims=True)
+    normals = normals / np.where(largest > 0, largest, 1)
 
-    # Map the points into the unit cube.
-    low, high = points.min(0), points.max(0)
-    size = (high - low).max() * scale
-    origin = (low + high) / 2 - size / 2
-    x = (points - origin) / size
+    problem = _Problem(
+        points, depth=depth, full_depth=full_depth,
+        samples_per_node=samples_per_node, point_weight=point_weight,
+        scale=scale, k_area=k_area, boundary=boundary)
+    normals = _unit(problem.sums(_unit(normals)))
+    totals = problem.solve(normals, cg_tol, cg_iters)
+    problem.systems = problem.splats = None   # less memory
+    vertices, triangles = problem.surface(
+        totals, fewer_triangles=fewer_triangles)
+    density = None
+    if densities:
+        k = max(problem.k, 1)
+        radius = problem.tree.query(vertices, [k], workers=-1)[0][:, 0]
+        density = -np.log(samples_per_node * np.pi * radius ** 2 / k) / \
+            np.log(4)
+    return vertices * problem.size + problem.origin, triangles, density
 
-    # Area of each sample from its k nearest neighbours (sampling density).
-    tree = cKDTree(x)
-    k = min(k_area, len(x) - 1)
-    area = np.pi * tree.query(x, k + 1, workers=-1)[0][:, -1] ** 2 / k \
-        if k > 0 else np.ones(len(x))
-    tiny = 1e-12   # shorter vectors have no direction
-    unit = normals / np.maximum(
-        np.linalg.norm(normals, axis=1, keepdims=True), tiny)
 
-    # Merge the samples falling in the same finest cell (as PoissonRecon):
-    # summed normal direction, magnitude spn * area.
-    res = 1 << depth
-    cells = np.clip(np.floor(x * res).astype(np.int64), 0, res - 1)
-    _, group = np.unique(_encode(cells, res), return_inverse=True)
-    count = np.bincount(group).astype(np.float64)
-    samples = np.stack([np.bincount(group, x[:, i]) for i in range(3)], 1)
-    samples /= count[:, None]
-    direction = np.stack([np.bincount(group, unit[:, i]) for i in range(3)], 1)
-    length = np.linalg.norm(direction, axis=1)
-    sample_area = samples_per_node * np.bincount(group, area)
-    inward = -direction / np.maximum(length, tiny)[:, None] * \
-        sample_area[:, None] * (length > tiny)[:, None]
-    screen = point_weight * samples_per_node * area.mean()
-
-    # Splatting depth: where a cell holds samples_per_node samples, split
-    # between the two nearest depths; no refinement beyond it.
-    level = np.clip(-np.log(np.maximum(sample_area / count, 1e-99)) /
-                    np.log(4), 0, depth)
-    top = np.maximum(np.ceil(level).astype(np.int64), 0)
-    finest = max(int(top.max()), 1)
-    full_depth = min(max(full_depth, 1), finest)
-
-    # The octree, and the right-hand side <grad phi, V> of every depth.
-    regions, feed, nodes = zip(*(
-        _active(samples, top, d, full_depth, fewer_cells=fewer_cells)
-        for d in range(finest + 1)), strict=True)
-    depths = [_Depth(d, keys) for d, keys in enumerate(nodes)]
-    divergence = _right_hand_side(samples, inward, level, nodes, feed)
-
-    # Cascadic solve, coarse to fine; ``totals[d]`` is the indicator function
-    # up to depth d, as a trilinear function of that depth near its active
-    # nodes (the complete depths are thus collapsed into one).
-    totals = []
-    for d, dep in enumerate(depths):
-        centroid, weight = _gather(samples, count, dep.res,
-                                   regions[d] if d > full_depth else None)
-        totals.append(_solve_depth(
-            dep, totals[-1] if d else None, centroid,
-            screen * dep.res * weight, divergence[d], cg_tol=cg_tol,
-            cg_iters=cg_iters, boundary=boundary))
-    del divergence
-    solved = [totals[full_depth], *depths[full_depth + 1:]]
-    iso = np.average(_evaluate(solved, samples), weights=count)
-    vertices, triangles = _extract(totals, _leaves(
-        [total.keys for total in totals], regions, full_depth), iso)
-    if fewer_triangles:
-        vertices, triangles = _fewer_triangles(vertices, triangles)
-    if not densities:
-        return vertices * size + origin, triangles, None
-    k = max(k, 1)
-    radius = tree.query(vertices, [k], workers=-1)[0][:, 0]
-    return vertices * size + origin, triangles, -np.log(
-        samples_per_node * np.pi * radius ** 2 / k) / np.log(4)
+def _unit(vectors: np.ndarray) -> np.ndarray:
+    """Vectors of length one; zero for the very short ones: no direction."""
+    length = np.linalg.norm(vectors, axis=1, keepdims=True)
+    tiny = 1e-12
+    return np.where(length > tiny, vectors / np.maximum(length, tiny), 0.0)
 
 
 class PSR(_SolverCLI):

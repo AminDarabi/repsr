@@ -13,31 +13,34 @@ Run with ``pytest``, after ``pip install -e ".[test]"``.
 
 import tracemalloc
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import numpy as np
 import open3d as o3d
 import pytest
+from scipy.ndimage import map_coordinates
 from scipy.spatial import KDTree
 
 import repsr
-from repsr.fused import _Problem, _update_normals
+from repsr.bricks import _FIELD, CORNERS, NODES, SIDE, Bricks, cube
+from repsr.fused import _update_normals
 from repsr.psr import (
-    _CORNERS,
-    _decode,
-    _Depth,
-    _divergence,
-    _encode,
-    _fewer_triangles,
+    _cells,
     _fill,
-    _solve_depth,
+    _hats,
+    _interpolation,
+    _Leaves,
+    _Problem,
     _surface,
+    _System,
 )
 from repsr.utility import (
     Boundary,
     InitMethod,
     estimate_noise,
     find_outliers,
+    in_threads,
     normals_point_inward,
     signed_volume,
 )
@@ -123,7 +126,7 @@ def outward(normals: np.ndarray, truth: np.ndarray) -> float:
 
 
 def systems(points: np.ndarray, **options: object) -> _Problem:
-    """Build the systems of the fused solver, as ``psr`` by default."""
+    """Build the systems of all the depths, as ``psr`` by default."""
     return _Problem(points, **{
         "full_depth": 5, "samples_per_node": 1.5, "scale": 1.1, "k_area": 16,
         **options})
@@ -199,46 +202,70 @@ class TestTorus:
             *torus(n), point_weight=0.0, boundary=boundary)
         assert volume(vertices, triangles) == pytest.approx(1, abs=0.03)
 
-    def test_fewer_cells(self, points: np.ndarray, truth: np.ndarray) -> None:
-        """About the same surface, from fewer nodes at the finest depth."""
-        nodes = {}
-
-        def count(dep: _Depth, *args: object, **options: object) -> _Depth:
-            nodes.setdefault(fewer, []).append(len(dep.keys))
-            return _solve_depth(dep, *args, **options)
-
-        for fewer in (False, True):
-            with mock.patch("repsr.psr._solve_depth", side_effect=count):
-                vertices, triangles, _ = repsr.poisson_reconstruction(
-                    points, truth, fewer_cells=fewer)
-            assert volume(vertices, triangles) == pytest.approx(1, abs=0.01)
-        # only at the finest depth
-        assert nodes[True][:-1] == nodes[False][:-1]
-        assert nodes[True][-1] < 0.8 * nodes[False][-1]
-        problem = systems(points, depth=8, point_weight=2.0,
-                          boundary="neumann", fewer_cells=True)
-        assert [len(level.dep.keys) for level in problem.levels] == nodes[True]
-
     @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
-    def test_one_matrix_in_memory(
+    def test_memory(
         self, boundary: Boundary, points: np.ndarray, truth: np.ndarray,
     ) -> None:
-        """The matrix of a depth is written once, and never copied."""
-        depths = []
+        """Some numbers for every node: there is no matrix of a depth.
 
-        def measure(dep: _Depth, *args: object, **options: object) -> _Depth:
-            tracemalloc.start()
-            solution = _solve_depth(dep, *args, **options)
-            depths.append((len(dep.keys), tracemalloc.get_traced_memory()[1]))
-            tracemalloc.stop()
-            return solution
+        Neither stored with the systems, nor written to solve one of them.
+        """
+        solve, written = _System.solve, []
 
-        with mock.patch("repsr.psr._solve_depth", side_effect=measure):
-            repsr.poisson_reconstruction(points, truth, boundary=boundary)
-        nodes, peak = max(depths)   # the largest depth
-        # 27 entries per node: a value of 8 bytes, and a column of 4
-        matrix = 27 * (8 + 4) * nodes
-        assert peak < 2 * matrix
+        def traced(system: _System, *args: object) -> None:
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            solve(system, *args)
+            written.append((tracemalloc.get_traced_memory()[1] - before) /
+                           (NODES * system.bricks.n))
+
+        tracemalloc.start()
+        with (mock.patch("repsr.utility._THREADS", 1),   # always the same peak
+              mock.patch.object(_System, "solve", traced)):
+            problem = systems(
+                points, depth=8, point_weight=2.0, boundary=boundary)
+            stored = tracemalloc.get_traced_memory()[0]
+            problem.solve(problem.sums(truth), 1e-3, 100)
+        tracemalloc.stop()
+        nodes = NODES * sum(bricks.n for bricks in problem.bricks)
+        most = 100   # bytes per node; the 27 values of a matrix are 108
+        assert stored < most * nodes
+        assert len(written) == len(problem.systems)
+        assert max(written) < most
+
+    def test_one_thread(self, points: np.ndarray, truth: np.ndarray) -> None:
+        """The number of threads does not change any bit of the result."""
+        several = repsr.poisson_reconstruction(points, truth)
+        with mock.patch("repsr.utility._THREADS", 1):
+            one = repsr.poisson_reconstruction(points, truth)
+        for a, b in zip(several, one, strict=True):
+            np.testing.assert_array_equal(a, b)
+
+    def test_no_new_threads(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """When the main thread has ended, a pool takes no new work."""
+        expected = repsr.poisson_reconstruction(points, truth)
+        pool = ThreadPoolExecutor(2)
+        pool.shutdown()
+        with mock.patch("repsr.utility._pool", return_value=pool):
+            result = repsr.poisson_reconstruction(points, truth)
+        for a, b in zip(result, expected, strict=True):
+            np.testing.assert_array_equal(a, b)
+
+    def test_a_thread_does_not_start(self) -> None:
+        """An error: the pool has the work already, and could do it too."""
+        done = []
+        with (
+            mock.patch("repsr.utility._THREADS", 2),
+            mock.patch("repsr.utility._pool",
+                       return_value=ThreadPoolExecutor(2)),
+            mock.patch("threading.Thread.start",
+                       side_effect=RuntimeError("can't start new thread")),
+            pytest.raises(RuntimeError, match="new thread"),
+        ):
+            in_threads(done.append, range(3))
+        assert not done
 
     @pytest.mark.parametrize(("function", "solver", "more"), [
         (repsr.iterative_poisson_reconstruction,
@@ -252,7 +279,7 @@ class TestTorus:
     ) -> None:
         """The two functions with a loop pass them on."""
         options = {"depth": 7, "point_weight": 4.0, "scale": 1.3,
-                   "boundary": "neumann", "fewer_cells": True, **more}
+                   "boundary": "neumann", **more}
         with (
             mock.patch(solver, side_effect=InterruptedError) as called,
             pytest.raises(InterruptedError),
@@ -295,6 +322,81 @@ class TestTorus:
             np.log2(size / np.sqrt(cell)), abs=0.1)
         assert repsr.poisson_reconstruction(
             points, points, depth=4, densities=False)[2] is None
+
+    def test_area_of_the_points(self) -> None:
+        """The areas of all the points are the one of the torus."""
+        problem = systems(torus(4000)[0], depth=8, point_weight=2.0,
+                          boundary="neumann")
+        area = problem.area.sum() / 1.5 * problem.size ** 2
+        assert area == pytest.approx(
+            4 * np.pi ** 2 * MAJOR * MINOR, rel=0.03)
+
+    def test_iso_value(self) -> None:
+        """The average at the points, also where a cell has many of them."""
+        points, normals = uneven_torus(3000)
+        problem = systems(points, depth=4, point_weight=2.0,
+                          boundary="neumann")
+        assert len(problem.samples) < len(points) / 2
+        total = problem.solve(problem.sums(normals), 1e-3, 100)[-1]
+        values = _interpolation(problem.bricks[-1], *_hats(
+            problem.bricks[-1], problem.samples)) @ total.ravel()
+        assert problem.iso == pytest.approx(
+            values[problem.group].mean(), rel=1e-6)
+
+    def test_only_the_directions_of_the_normals_count(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """Also for very short or long ones, and all of them together."""
+        expected, triangles, _ = repsr.poisson_reconstruction(points, truth)
+        length = 10.0 ** np.random.default_rng(0).uniform(
+            -200, 200, len(points))
+        vertices, same, _ = repsr.poisson_reconstruction(
+            points, truth * length[:, None])
+        np.testing.assert_array_equal(same, triangles)
+        np.testing.assert_allclose(vertices, expected, atol=1e-6)
+
+    @pytest.mark.parametrize("value", [0.0, np.nan, np.inf])
+    def test_no_normals(self, value: float, points: np.ndarray) -> None:
+        """Normals which are zero or not finite have no direction."""
+        with pytest.raises(ValueError, match="zero or not finite"):
+            repsr.poisson_reconstruction(points, np.full_like(points, value))
+
+    @pytest.mark.parametrize("n", [3999, 4001])
+    def test_one_normal_per_point(self, n: int, points: np.ndarray) -> None:
+        """Else the normals belong to other points."""
+        with pytest.raises(ValueError, match=f"4000 points, but {n} normals"):
+            repsr.poisson_reconstruction(points, torus(n)[1])
+
+    def test_tolerance_of_zero(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """The solver stops where single precision does, at 1e-5."""
+        (vertices, triangles, _), (others, _, _) = (
+            repsr.poisson_reconstruction(
+                points, truth, cg_tol=tolerance, cg_iters=1000)
+            for tolerance in (0.0, 1e-5))
+        np.testing.assert_array_equal(vertices, others)
+        check_closed(vertices, triangles)
+        assert volume(vertices, triangles) == pytest.approx(1, abs=0.01)
+
+    def test_very_dense_parts(self) -> None:
+        """Their areas, and all the numbers of the solver, are very small."""
+        rng = np.random.default_rng(1)
+        centers = rng.normal(size=(40, 3))
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        points = np.repeat(centers, 20, axis=0)
+        vertices, triangles, _ = repsr.poisson_reconstruction(
+            points + 1e-12 * rng.normal(size=points.shape), points, depth=6)
+        check_closed(vertices, triangles)
+
+    def test_largest_depth(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """There are no deeper cells than the ones of depth 20."""
+        for a, b in zip(*(repsr.poisson_reconstruction(
+                points, truth, depth=depth) for depth in (20, 70)),
+                strict=True):
+            np.testing.assert_array_equal(a, b)
 
     def test_fused(self, points: np.ndarray, truth: np.ndarray) -> None:
         """The default options: an accurate surface in a few iterations."""
@@ -391,7 +493,7 @@ class TestTorus:
         On a line or a plane there is none.
         """
         square = np.c_[points[:30, :2], np.zeros(30)]
-        for few in (points[:8], points[:4], _CORNERS.astype(float), square,
+        for few in (points[:8], points[:4], CORNERS.astype(float), square,
                     square * [1, 0, 0]):
             meshes, normals = function(
                 cloud(few), max_iter=2, depth=4, seed=0)
@@ -399,9 +501,22 @@ class TestTorus:
             assert normals[-1].shape == few.shape
             assert np.isfinite(normals[-1]).all()
 
+    def test_two_points(self) -> None:
+        """With the same normal: a plane, which cuts the whole domain.
+
+        They are splatted at depth 0.
+        """
+        up = np.array([0, 0, 1])
+        vertices, triangles, _ = repsr.poisson_reconstruction(
+            np.eye(2, 3), [up, up], scale=2.0, boundary="neumann")
+        np.testing.assert_allclose(vertices @ up, 0, atol=1e-6)
+        a, b, c = np.moveaxis(vertices[triangles], 1, 0)
+        area = np.cross(b - a, c - a).sum(0) / 2
+        np.testing.assert_allclose(area, 2.0 ** 2 * up, atol=1e-5)
+
     def test_a_few_points_vote_on_their_side(self) -> None:
         """A normal update needs votes of one side: k = 10 of 8 points."""
-        corners = _CORNERS.astype(float)
+        corners = CORNERS.astype(float)
         normals = repsr.fused_iterative_reconstruction(cloud(corners))[1]
         assert outward(normals[-1], corners - 0.5) > NEARLY_ALL
 
@@ -418,28 +533,27 @@ class TestTorus:
             cloud(corner), max_iter=1, **options)[0][-1].has_triangles()
 
     @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
-    def test_fused_solver_equals_psr(self, boundary: Boundary) -> None:
-        """The same surface, from systems which are built once.
+    def test_solved_again(self, boundary: Boundary) -> None:
+        """The surface of ``psr``, from systems which had other normals before.
 
-        Uneven sampling: several depths. Every point has its own cell at the
-        maximum depth (``psr`` adds the normals of the points of a cell). With
-        all the triangles, as in the loop.
+        Uneven sampling: several depths. With all the triangles, as in the loop
+        of the fused solver.
         """
         points, normals = uneven_torus(4000)
         vertices, triangles, _ = repsr.poisson_reconstruction(
             points, normals, depth=14, point_weight=10.0,
-            cg_tol=1e-10, cg_iters=1000, boundary=boundary,
+            cg_tol=1e-6, cg_iters=1000, boundary=boundary,
             fewer_triangles=False)
         problem = systems(
             points, depth=14, point_weight=10.0, boundary=boundary)
         assert len(problem.count) == len(points)
-        samples = np.zeros_like(normals)
-        samples[problem.group] = normals
-        others, faces = problem.reconstruct(samples, 1e-10, 1000)
+        for samples in (normals[::-1], normals):
+            others, faces = problem.surface(problem.solve(
+                problem.sums(samples), 1e-6, 1000), fewer_triangles=False)
         np.testing.assert_array_equal(faces, triangles)
+        # single precision: far below the finest cell, which is 0.024 wide
         np.testing.assert_allclose(
-            np.asarray(problem.mesh(others, faces).vertices),
-            vertices, atol=1e-6)
+            others * problem.size + problem.origin, vertices, atol=5e-5)
 
     @pytest.mark.parametrize("seed", [0, 1, 2])
     def test_black_box_neumann(
@@ -777,26 +891,106 @@ class TestNoise:
 class TestSurface:
     """The surfaces have no cracks between octree leaves of several depths."""
 
-    @pytest.mark.parametrize("seed", range(10))
-    def test_random_octrees(self, seed: int) -> None:
-        """Neighbours of any depths, and any signs at the corners."""
+    @staticmethod
+    def random_octree(
+        rng: np.random.Generator, value: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Vertices and links of a surface, for the ``value`` at 17^3 nodes."""
         finest = 4
-        rng = np.random.default_rng(seed)
-        value = rng.normal(size=(17, 17, 17))
-        for side in (0, -1):   # outside on the border of the domain
-            value[side] = value[:, side] = value[:, :, side] = -1
-        leaves, values, cells = {}, {}, np.arange(8)
+        leaves, cells = [], CORNERS
+        sizes = np.zeros((17, 17, 17), dtype=np.int64)   # 0 outside
         for d in range(1, finest + 1):
             split = rng.random(len(cells)) < (0.5 if d < finest else 0)
-            leaves[d] = np.sort(cells[~split])
-            corners = _decode(leaves[d], 1 << d)[:, None] + _CORNERS
-            values[d] = value[tuple(
-                np.moveaxis(corners << (finest - d), -1, 0))]
-            children = _decode(cells[split], 1 << d)[:, None] * 2 + _CORNERS
-            cells = _encode(children, 2 << d).ravel()
-        surface = _surface(leaves, values)
-        check_closed(*surface)
-        check_closed(*_fewer_triangles(*surface))
+            size = 1 << (finest - d)
+            lower = cells[~split] * size
+            for x, y, z in lower:
+                sizes[x:x + size, y:y + size, z:z + size] = size
+            leaves.append((lower, np.full(len(lower), size)))
+            cells = (cells[split][:, None] * 2 + CORNERS).reshape(-1, 3)
+        # the finest ones first
+        lower, size = map(np.concatenate, zip(*leaves[::-1], strict=True))
+        corners = lower[:, None] + CORNERS * size[:, None, None]
+        return _surface(
+            _Leaves(lower, size, value[tuple(np.moveaxis(corners, -1, 0))]),
+            lambda cells: sizes[tuple(np.moveaxis(cells, -1, 0))])
+
+    @pytest.mark.parametrize("seed", range(10))
+    def test_random_octrees(self, seed: int) -> None:
+        """Neighbours of any depths, and any signs at the corners, or zero."""
+        rng = np.random.default_rng(seed)
+        value = rng.normal(size=(17, 17, 17))
+        value[::2, ::3] = 0
+        for side in (0, -1):   # outside on the border of the domain
+            value[side] = value[:, side] = value[:, :, side] = -1
+        surface = self.random_octree(rng, value)
+        for fewer in (False, True):
+            check_closed(*_fill(*surface, fewer_triangles=fewer))
+
+    @pytest.mark.parametrize("seed", range(10))
+    def test_open_at_the_border(self, seed: int) -> None:
+        """A surface which the domain cuts is open there, and only there."""
+        rng, border = np.random.default_rng(seed), 16
+        surface = self.random_octree(rng, rng.normal(size=(17, 17, 17)))
+        for fewer in (False, True):
+            vertices, triangles = _fill(*surface, fewer_triangles=fewer)
+            edges = {*map(tuple, triangles[:, [0, 1, 1, 2, 2, 0]].reshape(
+                -1, 2).tolist())}
+            assert len(edges) == triangles.size   # once in every direction
+            ends = vertices[[(a, b) for a, b in edges if (b, a) not in edges]]
+            assert len(ends) > 0
+            assert np.all(np.any(
+                np.all((ends == 0) | (ends == border), axis=1), axis=1))
+
+    def test_an_outlier_in_a_corner(self) -> None:
+        """Its splat, refined, reaches far out of the domain.
+
+        It must not pile up on the border: there would be another surface.
+        """
+        points, normals = torus(1000)
+        check_closed(*repsr.poisson_reconstruction(
+            np.append(points, [[2, 2, 2]], axis=0),
+            np.append(normals, [[-1, -1, -1]], axis=0),
+            boundary="neumann")[:2])
+
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_one_value_per_corner(self, boundary: Boundary) -> None:
+        """Whatever the leaf, bit by bit, also at the nodes in no brick.
+
+        The nodes on the border (Dirichlet) are in no brick, or not free.
+        """
+        points, normals = uneven_torus(1000)
+        problem = systems(points, depth=9, point_weight=2.0, scale=1.0,
+                          boundary=boundary)
+        totals = problem.solve(problem.sums(normals), 1e-3, 100)
+        with mock.patch("repsr.psr._surface", wraps=_surface) as called:
+            problem.surface(totals, fewer_triangles=True)
+        lower, size, values = called.call_args.args[0]
+        corners = lower[:, None] + CORNERS * size[:, None, None]
+        _, first, node = np.unique(
+            corners.reshape(-1, 3), axis=0, return_index=True,
+            return_inverse=True)
+        np.testing.assert_array_equal(
+            values.ravel(), values.ravel()[first][node])
+        border = np.any(corners % (1 << problem.finest) == 0, axis=2)
+        zero = values[border] == -np.float32(problem.iso)
+        assert zero.size > 0
+        assert zero.all() == (boundary == "dirichlet")
+
+    @pytest.mark.parametrize("fewer", [False, True])
+    def test_random_functions(self, *, fewer: bool) -> None:
+        """On an octree of the solver, for random values at all its nodes."""
+        problem = systems(uneven_torus(2000)[0], depth=8, point_weight=2.0,
+                          boundary="dirichlet")
+        rng, totals = np.random.default_rng(0), []
+        for bricks in problem.bricks:
+            values = bricks.zeros()
+            values[:, :-1] = rng.normal(size=(NODES, bricks.n))
+            bricks.cut(values)   # zero on the border
+            total = bricks.around(values, slice(None, bricks.n))
+            totals.append(total + bricks.prolong(totals[-1]) if totals
+                          else total)
+        problem.iso = 0.5
+        check_closed(*problem.surface(totals, fewer_triangles=fewer))
 
     @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
     def test_fewer_triangles(self, boundary: Boundary) -> None:
@@ -826,18 +1020,21 @@ class TestSurface:
                         [0, 1, 0.5], [0, 0.5, 0], [0.5, 0, 0]])
         u = np.arange(len(one) + len(two))
         v = np.r_[1, 2, 3, 0, 5:10, 4]
-        vertices, triangles = _fewer_triangles(*_fill(
-            np.concatenate([one, two]), u, v, leaf=np.repeat([0, 1], [4, 6])))
+        links = np.arange(4 * len(u))   # the others are in no polygon
+        links[4 * u] = 4 * v
+        vertices, triangles = _fill(
+            np.concatenate([one, two]), links, fewer_triangles=True)
         np.testing.assert_allclose(vertices[len(u):], [two.mean(0)])
         np.testing.assert_array_equal(triangles, [
             [1, 2, 0], [2, 3, 0],
             *([a, b, len(u)] for a, b in zip(u[4:], v[4:], strict=True))])
 
-    def test_fewer_triangles_of_no_surface(self) -> None:
+    @pytest.mark.parametrize("fewer", [False, True])
+    def test_no_surface(self, *, fewer: bool) -> None:
         """There is nothing to fill."""
-        empty = np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
-        for before, after in zip(empty, _fewer_triangles(*empty), strict=True):
-            np.testing.assert_array_equal(before, after)
+        for part in _fill(np.empty((0, 3)), np.empty(0, dtype=np.int64),
+                          fewer_triangles=fewer):
+            assert part.shape == (0, 3)
 
     def test_uneven_sampling(self) -> None:
         """The surface of ``psr``, with several depths."""
@@ -960,28 +1157,275 @@ class TestNormalUpdate:
         np.testing.assert_allclose(small[1], normals[1], atol=1e-6)
 
 
+class TestBricks:
+    """The grids of the solver, in bricks of 8^3 nodes."""
+
+    @pytest.fixture
+    def grids(self) -> tuple[Bricks, Bricks]:
+        """Give the complete ones of the depths 3 and 4.
+
+        With Neumann boundary conditions: the border of the domain is a part
+        of them.
+        """
+        coarse = Bricks(3, None, None, "neumann")
+        return coarse, Bricks(4, None, coarse, "neumann")
+
+    @staticmethod
+    def function(bricks: Bricks) -> tuple[np.ndarray, np.ndarray]:
+        """Give a random function: on the grid, and as values of the bricks."""
+        res = bricks.res
+        grid = np.random.default_rng(0).normal(size=3 * [res + 1])
+        values = bricks.zeros()
+        values.reshape(-1)[bricks.place(cube(range(res + 1)))] = grid.ravel()
+        return grid, values
+
+    def test_energy(self, grids: tuple[Bricks, Bricks]) -> None:
+        """The stiffness matrix gives the integral of ``|grad u|^2``.
+
+        The function is linear along every axis in a cell: two points of a
+        Gauss quadrature are enough.
+        """
+        bricks, energy = grids[1], 0
+        grid, values = self.function(bricks)
+        points = 0.5 + np.array([[-1], [1]]) / np.sqrt(12)
+        for axis in range(3):
+            slope = np.moveaxis(np.diff(grid, axis=axis), axis, 0) * bricks.res
+            for _ in range(2):   # along the two other axes
+                a, b = (np.moveaxis(slope, -1, 0)[s]
+                        for s in (np.s_[:-1], np.s_[1:]))
+                slope = (a[None] + points[..., None, None] * (b - a)[None])
+                slope = slope.reshape(-1, *a.shape[1:])
+            energy += np.mean(slope ** 2)
+        system = _System(bricks, np.empty((0, 3)), np.empty(0), None)
+        product = bricks.zeros()
+        system.product(values, product)
+        # the product is zero outside the domain
+        assert np.sum(values * product) == pytest.approx(energy, rel=1e-5)
+
+    @pytest.mark.parametrize("first", [0, 16])
+    def test_some_of_the_bricks(
+        self, grids: tuple[Bricks, Bricks], first: int,
+    ) -> None:
+        """The matrix is a part of the one of the complete grid.
+
+        Also at both ends of the domain, where the outside is a mirror image.
+        """
+        rng = np.random.default_rng(0)
+        some = Bricks(5, first + rng.integers(0, 16, (12, 3)), grids[1],
+                      "neumann")
+        nodes = cube(range(33))
+        nodes = nodes[some.number(nodes >> 3) < some.n]
+        function, products = rng.normal(size=len(nodes)), []
+        for bricks in (some, Bricks(5, None, grids[1], "neumann")):
+            values, product = bricks.zeros(), bricks.zeros()
+            values.reshape(-1)[bricks.place(nodes)] = function
+            _System(bricks, np.empty((0, 3)), np.empty(0), None).product(
+                values, product)
+            products.append(product.reshape(-1)[bricks.place(nodes)])
+        np.testing.assert_allclose(*products, atol=1e-6)
+
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_active(self, boundary: Boundary) -> None:
+        """Near the samples are the unknowns and the screening of a depth."""
+        problem = systems(uneven_torus(1000)[0], depth=8, full_depth=3,
+                          point_weight=2.0, boundary=boundary)
+        level = -np.log(problem.area / problem.count) / np.log(4)
+        border = int(boundary == "dirichlet")   # no unknowns there
+        for d in range(4, problem.finest + 1):
+            bricks, system = problem.bricks[d], problem.systems[d]
+            cells = _cells(problem.samples[level > d - 1], bricks.res)
+            # within two cells: from c - 2 to c + 2, with the corners to c + 3
+            region, corners = (
+                {*map(tuple, (cells[:, None] + cube(range(-2, last))).reshape(
+                    -1, 3))} for last in (3, 4))
+            nodes = cube(range(SIDE))[:, None] + SIDE * bricks.ijk
+            free = nodes[np.isfinite(system.diagonal[:, :-1])]
+            assert {*map(tuple, free)} == {
+                node for node in corners
+                if min(node) >= border and max(node) <= bricks.res - border}
+            held = np.array([
+                cell in region for cell in
+                map(tuple, _cells(problem.samples, bricks.res))])
+            assert np.sum(system.root_weights ** 2) == pytest.approx(
+                2 * problem.area.sum() * bricks.res *
+                problem.count[held].sum() / problem.count.sum(), rel=1e-5)
+        assert not held.all()
+
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_iso_value(self, boundary: Boundary) -> None:
+        """The mean of the function at the samples, summed over the depths."""
+        points, normals = uneven_torus(1000)
+        problem = systems(points, depth=8, full_depth=3, point_weight=2.0,
+                          boundary=boundary)
+        problem.solve(problem.sums(normals), 1e-3, 100)
+        chi = np.zeros(len(problem.samples))
+        for bricks, system in zip(
+                problem.bricks, problem.systems, strict=True):
+            nodes = cube(range(SIDE))[:, None] + SIDE * bricks.ijk
+            inside = np.all((nodes >= 0) & (nodes <= bricks.res), axis=2)
+            grid = np.zeros(3 * [bricks.res + 1])
+            grid[tuple(nodes[inside].T)] = system.x[:, :-1][inside]
+            chi += map_coordinates(
+                grid, problem.samples.T * bricks.res, order=1)
+        assert problem.iso == pytest.approx(
+            np.average(chi, weights=problem.count), rel=1e-6)
+
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_outside(self, boundary: Boundary) -> None:
+        """The cells around the bricks which are not in the domain."""
+        problem = systems(uneven_torus(1000)[0], depth=8, full_depth=3,
+                          scale=1.0, point_weight=2.0, boundary=boundary)
+        for bricks in problem.bricks:
+            cells = _FIELD.nodes[:, None] + SIDE * bricks.ijk
+            outside = np.any((cells < 0) | (cells >= bricks.res), axis=2)
+            assert outside.any()
+            np.testing.assert_array_equal(
+                np.sort(bricks.beyond), np.flatnonzero(outside))
+
+    @pytest.mark.parametrize("boundary", ["neumann", "dirichlet"])
+    def test_diagonal(self, boundary: Boundary) -> None:
+        """It is the one of the matrix, also on the border of the domain."""
+        problem = systems(torus(3000)[0], depth=5, scale=1.0, point_weight=2.0,
+                          boundary=boundary)
+        bricks, system = problem.bricks[-1], problem.systems[-1]
+        diagonal = system.diagonal.reshape(-1)
+        for place in np.random.default_rng(0).choice(
+                np.flatnonzero(np.isfinite(diagonal)), 30):
+            values, product = bricks.zeros(), bricks.zeros()
+            values.reshape(-1)[place] = 1
+            system.product(values, product)
+            assert product.reshape(-1)[place] == pytest.approx(
+                diagonal[place], rel=1e-5)
+
+    def test_screening_of_a_constant(self) -> None:
+        """The weight of all the points, times ``2^d`` at the depth d.
+
+        For the function x, times its mean at the points: a cell has their
+        centroid.
+        """
+        problem = systems(torus(3000)[0], depth=6, full_depth=6,
+                          point_weight=4.0, boundary="neumann")
+        mean = np.average(problem.samples[:, 0], weights=problem.count)
+        for bricks, system in zip(
+                problem.bricks, problem.systems, strict=True):
+            nodes = cube(range(SIDE))[:, None] + SIDE * bricks.ijk
+            for function, expected in (
+                    (1, 1), (nodes[..., 0] / bricks.res, mean)):
+                values, product = bricks.zeros(), bricks.zeros()
+                values[:, :-1] = function
+                system.product(values, product)
+                assert product.sum() == pytest.approx(
+                    4 * problem.area.sum() * bricks.res * expected, rel=1e-4)
+
+    def test_screening_alone(self) -> None:
+        """Without normals, the function is 1/2 everywhere, at every depth."""
+        points, normals = torus(3000)
+        problem = systems(points, depth=6, point_weight=10.0,
+                          boundary="neumann")
+        for total in problem.solve(0 * problem.sums(normals), 1e-5, 1000):
+            np.testing.assert_allclose(total[:NODES], 0.5, atol=1e-3)
+
+    def test_between_depths(self, grids: tuple[Bricks, Bricks]) -> None:
+        """The same function on the finer grid."""
+        coarse, fine = grids
+        _, values = self.function(coarse)
+        coarse.mirror(values)
+        around = coarse.around(values, slice(None, coarse.n))
+        finer = fine.prolong(around)
+        x = np.random.default_rng(1).random((100, 3))
+        np.testing.assert_allclose(
+            _interpolation(fine, *_hats(fine, x)) @ finer.ravel(),
+            _interpolation(coarse, *_hats(coarse, x)) @ around.ravel(),
+            atol=1e-5)
+
+
 class TestRightHandSide:
-    """The right-hand side of the linear systems."""
+    """The right-hand sides of the linear systems."""
 
     @pytest.mark.parametrize("depth", [1, 2, 4])
-    @pytest.mark.parametrize("refine", [False, True])
-    def test_of_a_constant(self, depth: int, *, refine: bool) -> None:
+    def test_of_a_constant(self, depth: int) -> None:
         """Summed over the nodes, ``<grad phi, V>`` is ``<grad 1, V> = 0``.
 
-        Also with cells on the border of the domain. Only at some of the
-        nodes, the values are the same.
+        Also with samples on the border of the domain.
         """
-        res = 1 << depth
-        cells = res // 2 if refine else res
-        keys = _encode(_decode(np.arange(cells ** 3), cells), res + 1)
-        field = np.random.default_rng(0).normal(size=(len(keys), 3))
-        nodes, values = _divergence(keys, field, res, refine=refine)
-        assert not np.allclose(values, 0, atol=1e-3)
-        assert values.sum() == pytest.approx(0, abs=1e-10)
-        some = nodes[::3]
-        kept, same = _divergence(keys, field, res, refine=refine, nodes=some)
-        np.testing.assert_array_equal(kept, some)
-        np.testing.assert_allclose(same, values[::3], atol=1e-12)
+        points, normals = torus(3000)
+        problem = systems(points, depth=depth, full_depth=depth, scale=1.0,
+                          point_weight=2.0, boundary="neumann")
+        for values in problem.right_hand_sides(problem.sums(normals)):
+            size = np.abs(values).sum()
+            assert size > 0
+            assert values.sum() / size == pytest.approx(0, abs=1e-5)
+        for bricks, (_, matrix) in zip(
+                problem.bricks, problem.splats, strict=True):
+            cells = cube(range(SIDE))[:, None] + SIDE * bricks.ijk
+            outside = np.any((cells < 0) | (cells >= bricks.res), axis=2)
+            assert outside.any()
+            assert not matrix.sum(axis=1).reshape(NODES, -1)[:, :-1][
+                outside].any()
+
+    def test_sparse_samples_at_the_border(self) -> None:
+        """Of a much finer grid: the sums are zero there too."""
+        rng = np.random.default_rng(0)
+        points = np.concatenate([rng.random((60, 3)),
+                                 0.5 + 0.03 * rng.random((3000, 3))])
+        problem = systems(points, depth=6, full_depth=6, scale=1.0,
+                          point_weight=2.0, boundary="neumann")
+        assert len(problem.splats[-1][0]) > 0
+        for values in problem.right_hand_sides(
+                rng.normal(size=problem.samples.shape)):
+            assert values.sum() / np.abs(values).sum() == pytest.approx(
+                0, abs=1e-5)
+
+    def test_depths_of_the_splats(self) -> None:
+        """Where a cell has 1.5 points, between the two nearest depths."""
+        problem = systems(uneven_torus(3000)[0], depth=8, scale=1.5,
+                          point_weight=2.0, boundary="neumann")
+        whole, depth = np.zeros((2, len(problem.samples)))
+        for d, (index, matrix) in enumerate(problem.splats):
+            part = matrix.sum(axis=0) / 8 ** d
+            whole[index] += part
+            depth[index] += d * part
+        np.testing.assert_allclose(whole, 1, rtol=1e-5)
+        np.testing.assert_allclose(4 ** -depth, problem.area / problem.count,
+                                   rtol=1e-4)
+
+    def test_of_the_coordinates(self) -> None:
+        """``<grad x, V>`` is the integral of ``V_x``: the sum of the vectors.
+
+        In a domain which is large enough for all of their splats. They are
+        on two depths.
+        """
+        problem = systems(torus(3000)[0], depth=6, full_depth=6, scale=1.5,
+                          point_weight=2.0, boundary="neumann")
+        assert min(len(index) for index, _ in problem.splats[-2:]) > 0
+        vectors = np.random.default_rng(0).random(problem.samples.shape)
+        for bricks, values in zip(
+                problem.bricks, problem.right_hand_sides(vectors),
+                strict=True):
+            x = cube(range(SIDE))[:, None] + SIDE * bricks.ijk
+            np.testing.assert_allclose(np.einsum(
+                "nb,nbi->i", values[:, :-1], x / bricks.res),
+                vectors.sum(0), rtol=1e-4)
+
+    def test_inside_the_domain(self) -> None:
+        """The boundary condition matters only at the nodes on the border.
+
+        Also for wide splats of sparse samples, which reach over it.
+        """
+        points, normals = uneven_torus(1000)
+        problems = [systems(
+            points, depth=8, full_depth=3, scale=1.0, point_weight=2.0,
+            boundary=boundary) for boundary in ("dirichlet", "neumann")]
+        for one, other, values, expected in zip(
+                *(problem.bricks for problem in problems),
+                *(problem.right_hand_sides(problem.sums(normals))
+                  for problem in problems), strict=True):
+            nodes = cube(range(SIDE))[:, None] + SIDE * one.ijk
+            inside = np.all((nodes > 0) & (nodes < one.res), axis=2)
+            np.testing.assert_allclose(
+                values[:, :-1][inside],
+                expected[:, other.number(one.ijk)][inside],
+                atol=1e-6 * np.abs(expected).max())
 
     def test_on_the_active_nodes(self) -> None:
         """The same as with complete depths.
@@ -993,13 +1437,15 @@ class TestRightHandSide:
         active, complete = (systems(
             points, depth=6, full_depth=full_depth, point_weight=10.0,
             boundary="neumann") for full_depth in (2, 6))
-        normals = truth[np.unique(active.group, return_index=True)[1]]
+        normals = active.sums(truth)
+        assert active.bricks[-1].n < complete.bricks[-1].n
         for one, values, other, expected in zip(
-                active.levels, active.right_hand_side(normals),
-                complete.levels, complete.right_hand_side(normals),
+                active.bricks, active.right_hand_sides(normals),
+                complete.bricks, complete.right_hand_sides(normals),
                 strict=True):
-            nodes = np.searchsorted(other.dep.keys, one.dep.keys)
-            np.testing.assert_allclose(values, expected[nodes], atol=1e-12)
+            np.testing.assert_allclose(
+                values[:, :-1], expected[:, other.number(one.ijk)],
+                atol=1e-6 * np.abs(expected).max())
 
 
 class TestInitialNormal:
@@ -1061,6 +1507,38 @@ class TestInitialNormal:
         with_normals = repsr.initial_normal(cloud(points, truth), "estimate")
         without = repsr.initial_normal(cloud(points), "estimate")
         np.testing.assert_allclose(with_normals, without)
+
+    def test_visibility_of_open3d(self, points: np.ndarray) -> None:
+        """The same visible points as with its hidden point removal."""
+        low, high = points.min(0), points.max(0)
+        unit = (points - (low + high) / 2) / (high - low).max()
+        expected = np.zeros_like(unit)
+        for view in cube(range(-1, 2)) * 1.5:
+            if view.any():
+                visible = np.asarray(
+                    cloud(unit).hidden_point_removal(view, 100.0)[1])
+                rays = view - unit[visible]
+                expected[visible] += rays / np.linalg.norm(
+                    rays, axis=1, keepdims=True)
+        length = np.linalg.norm(expected, axis=1)
+        seen = length > 0
+        np.testing.assert_allclose(
+            repsr.initial_normal(cloud(points), "visibility")[seen],
+            expected[seen] / length[seen, None], atol=1e-9)
+
+    def test_visibility_of_a_flat_cloud(self) -> None:
+        """Every point is seen from every view, also from its plane."""
+        x = np.random.default_rng(0).random((500, 3)) - 0.5
+        x[:, 2] = 0
+        x[:2, :2] = [[-0.5, -0.5], [0.5, 0.5]]   # the size of the cloud is 1
+        views = 1.5 * cube(range(-1, 2))
+        rays = views[views.any(1), None] - x
+        expected = np.sum(
+            rays / np.linalg.norm(rays, axis=2, keepdims=True), axis=0)
+        np.testing.assert_allclose(
+            repsr.initial_normal(cloud(x), "visibility"),
+            expected / np.linalg.norm(expected, axis=1, keepdims=True),
+            atol=1e-9)
 
     def test_visibility_is_outward(
         self, points: np.ndarray, truth: np.ndarray,
