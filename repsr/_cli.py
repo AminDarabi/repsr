@@ -9,7 +9,7 @@ import sys
 from abc import ABC, abstractmethod
 
 
-# Maybe it happens because unique jurney from C++/Java to Python :D
+# Maybe it happens because unique journey from C++/Java to Python :D
 class CLI(ABC):
     """Base class for all command line interfaces."""
 

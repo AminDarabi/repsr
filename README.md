@@ -14,12 +14,12 @@
 |---|---|---|
 | [`repsr fused`](repsr/fused.py) | without normals | fused iPSR, introduced here: faster, and made for noise and outliers too. **Start with this one** |
 | [`repsr ipsr`](repsr/ipsr.py) | without normals | iPSR: it runs PSR in a loop and estimates the normals on the way |
-| [`repsr psr`](repsr/psr.py) | with normals | screened PSR, with the same discretization as the official C++ code |
+| [`repsr psr`](repsr/psr.py) | with normals which point outward | screened PSR, with the same discretization as the official C++ code |
 
-On clean points, `fused` gives about the same surface as `ipsr` in half to two thirds of the time, and on noisy scans it is about 10 times faster. On scans with outliers, it overlaps 88% with the true shape, and `ipsr` 21%. See the [results](https://amindarabi.github.io/repsr/#results) and the [technical report](https://amindarabi.github.io/repsr/report.html).
+With the default options of both, `fused` gives about the same surface as `ipsr` on clean points in about half to two thirds of the time, and on noisy scans it is about 10 times faster. On scans with outliers, it overlaps 88% with the true shape, and `ipsr` 21%. See the [results](https://amindarabi.github.io/repsr/#results) and the [technical report](https://amindarabi.github.io/repsr/report.html).
 
 ## Installation
-With Python 3.10 or later:
+With Git and Python 3.10 to 3.14 (Open3D is not available for newer versions yet):
 ```bash
 pip install git+https://github.com/AminDarabi/repsr
 ```

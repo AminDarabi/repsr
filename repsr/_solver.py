@@ -11,8 +11,13 @@ the reconstruction itself: read the point cloud, save and plot the results.
 """
 
 import argparse
+import contextlib
 import inspect
+import io
+import os
+import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import get_args
 
@@ -20,18 +25,41 @@ import numpy as np
 import open3d as o3d
 
 from ._cli import CLI
-from .utility import Boundary
+from .utility import LARGEST, Boundary
+
+
+def number(kind: type, low: float) -> Callable[[str], float]:
+    """Type of an option: a finite number which is not below ``low``."""
+    def read(text: str) -> float:
+        value = kind(text)
+        if not low <= value < float("inf"):
+            error_message = f"not a number of at least {low}: {text}"
+            raise argparse.ArgumentTypeError(error_message)
+        return value
+    read.__name__ = kind.__name__   # argparse says it when the text is none
+    return read
+
+
+def fraction(text: str) -> float:
+    """Type of an option: a number above 0, at most 1."""
+    value = float(text)
+    if not 0 < value <= 1:
+        error_message = f"not a number above 0, at most 1: {text}"
+        raise argparse.ArgumentTypeError(error_message)
+    return value
 
 
 class _SolverCLI(CLI):
     """Base class of the reconstruction commands.
 
     A command runs ``function``: the defaults of its arguments are the
-    defaults of the parameters of the function, shown by ``--help``.
+    defaults of the parameters of the function, shown by ``--help``. ``saved``
+    are the names of the files of its result.
 
     """
 
     function = None
+    saved = ("mesh.ply",)
 
     @classmethod
     def default(cls, name: str) -> object:
@@ -53,7 +81,8 @@ class _SolverCLI(CLI):
         parser.add_argument(
             "input",
             type=str,
-            help="Path to the point cloud file",
+            help="Path to the point cloud file (.ply, .pcd, .xyz, .xyzn, "
+            ".xyzrgb or .pts)",
         )
         parser.add_argument(
             "--output", "-o",
@@ -62,20 +91,20 @@ class _SolverCLI(CLI):
         )
         parser.add_argument(
             "--depth",
-            type=int, default=cls.default("depth"),
+            type=number(int, 0), default=cls.default("depth"),
             help="Depth of the Poisson octree (default: %(default)s)",
         )
         parser.add_argument(
             "--point-weight", "-pw",
-            type=float, default=cls.default("point_weight"),
+            type=number(float, 0), default=cls.default("point_weight"),
             help="Screening weight of the Poisson reconstruction "
             "(default: %(default)s)",
         )
         parser.add_argument(
             "--scale",
-            type=float, default=cls.default("scale"),
+            type=number(float, 1), default=cls.default("scale"),
             help="Ratio between the reconstruction cube and the bounding box "
-            "of the points (default: %(default)s)",
+            "of the points, at least 1 (default: %(default)s)",
         )
         parser.add_argument(
             "--boundary",
@@ -96,18 +125,40 @@ class _SolverCLI(CLI):
     def load(cls, args: argparse.Namespace) -> o3d.geometry.PointCloud:
         """Read the input point cloud, and create the output directory.
 
-        Without the points which are not finite. Exit if one of them fails.
+        Without the points which are not finite. Exit if one of them fails, or
+        if the result would replace the input.
 
         """
-        points = o3d.io.read_point_cloud(
-            args.input, remove_nan_points=True, remove_infinite_points=True)
-        if not points.has_points():
+        said = io.StringIO()   # Open3D prints its errors, it does not raise
+        try:
+            with contextlib.redirect_stdout(said):
+                points = o3d.io.read_point_cloud(
+                    args.input, remove_nan_points=True,
+                    remove_infinite_points=True)
+        # some letters in the path, on Windows
+        except (RuntimeError, UnicodeDecodeError) as error:
+            sys.exit(f"repsr: error: cannot open {args.input}: {error}")
+        if sys.stderr:   # there is none without a console
+            sys.stderr.write(said.getvalue())
+        # of a damaged file it also returns the points which it did not read
+        if not points.has_points() or "failed" in said.getvalue():
             sys.exit(
                 f"repsr: error: no points could be read from {args.input}")
+        if not 0 < np.ptp(points.points, axis=0).max() < LARGEST:
+            sys.exit("repsr: error: all the points are at the same place, "
+                     "or too far apart")
         try:
             Path(args.output).mkdir(parents=True, exist_ok=True)
         except OSError as error:
             sys.exit(f"repsr: error: no output directory: {error}")
+        names, name = [*cls.saved], Path(args.input).name.lower()
+        if getattr(args, "save_iters", False) and re.fullmatch(
+                r"(mesh|normals)_\d+\.ply", name):
+            names.append(name)   # the result of an iteration
+        for file in (Path(args.output, name) for name in names):
+            if file.exists() and file.samefile(args.input):
+                sys.exit(f"repsr: error: the result would replace {file}, "
+                         "choose another output directory")
         return points
 
     @classmethod
@@ -138,30 +189,40 @@ class _SolverCLI(CLI):
         """
         if not meshes[-1].has_triangles():
             sys.exit("repsr: error: no surface was found, nothing is saved")
-        folder = Path(args.output)
         cloud = o3d.geometry.PointCloud(points.points)
+        cloud.colors = points.colors
 
         def write(suffix: str, index: int) -> None:
             # binary: ASCII files only keep 6 significant digits. Open3D
             # refuses the empty mesh of an iteration without surface
             done = o3d.io.write_triangle_mesh(
-                folder / f"mesh{suffix}.ply",
+                f"mesh{suffix}.ply",
                 meshes[index], write_ascii=False, write_vertex_normals=False,
                 write_vertex_colors=False, write_triangle_uvs=False,
             ) or not meshes[index].has_triangles()
             if normals is not None:
                 cloud.normals = o3d.utility.Vector3dVector(normals[index])
                 done &= o3d.io.write_point_cloud(
-                    folder / f"normals{suffix}.ply",
+                    f"normals{suffix}.ply",
                     cloud, write_ascii=False,
                 )
             if not done:
                 sys.exit(f"repsr: error: could not write in {args.output}")
 
-        write("", -1)
-        if getattr(args, "save_iters", False):
-            for i in range(len(meshes)):
-                write(f"_{i}", i)
+        # from inside the directory: on Windows, Open3D refuses a path with
+        # letters which are not in the code page of the system
+        here = Path.cwd()
+        try:   # an empty one is the current directory
+            os.chdir(Path(args.output))
+        except OSError:   # it is gone, or it cannot be entered
+            sys.exit(f"repsr: error: could not write in {args.output}")
+        try:
+            write("", -1)
+            if getattr(args, "save_iters", False):
+                for i in range(len(meshes)):
+                    write(f"_{i}", i)
+        finally:
+            os.chdir(here)
 
     @classmethod
     def plot(
@@ -182,11 +243,11 @@ class _SolverCLI(CLI):
         selected = np.unique(
             np.linspace(len(meshes) - 1, 0, args.plot, dtype=int),
         )
-        titles = [f"Iteration {i + 1}" for i in selected]
+        titles = [f"Iteration {i}" for i in selected]   # as the saved files
         positions = np.asarray(points.points)
 
         plotter = Plotter(
-            N=len(selected), title="Iterative Poisson Surface Reconstruction",
+            N=len(selected), title="Poisson Surface Reconstruction",
         )
         for at, (i, title) in enumerate(zip(selected, titles, strict=True)):
             vertices = np.asarray(meshes[i].vertices)

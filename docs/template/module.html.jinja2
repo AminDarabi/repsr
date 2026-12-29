@@ -3,7 +3,7 @@
    has a Markdown file of the same name beside it, and its page is this text. #}
 {% extends "default/module.html.jinja2" %}
 {% set file = module.source_file.with_suffix(".md") %}
-{% set report = file.exists() %}
+{% set report = module.modulename == "report" %}
 {# the docstring without its first line, which is for help(repsr) #}
 {% set text = (file.read_text("utf8") if report else module.docstring.partition("\n")[2] | to_markdown) | to_html %}
 {% block title %}{{ "Fused iPSR: technical report" if report else "repsr: options, method and Python API" }}{% endblock %}

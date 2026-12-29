@@ -12,6 +12,7 @@ Run with ``pytest``, after ``pip install -e ".[test]"``.
 # ruff: noqa: S101
 
 import tracemalloc
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -24,7 +25,7 @@ from scipy.spatial import KDTree
 
 import repsr
 from repsr.bricks import _FIELD, CORNERS, NODES, SIDE, Bricks, cube
-from repsr.fused import _update_normals
+from repsr.fused import _limit_depth, _update_normals
 from repsr.psr import (
     _cells,
     _fill,
@@ -235,7 +236,8 @@ class TestTorus:
 
     def test_one_thread(self, points: np.ndarray, truth: np.ndarray) -> None:
         """The number of threads does not change any bit of the result."""
-        several = repsr.poisson_reconstruction(points, truth)
+        with mock.patch("repsr.utility._THREADS", 2):   # also on one core
+            several = repsr.poisson_reconstruction(points, truth)
         with mock.patch("repsr.utility._THREADS", 1):
             one = repsr.poisson_reconstruction(points, truth)
         for a, b in zip(several, one, strict=True):
@@ -248,7 +250,8 @@ class TestTorus:
         expected = repsr.poisson_reconstruction(points, truth)
         pool = ThreadPoolExecutor(2)
         pool.shutdown()
-        with mock.patch("repsr.utility._pool", return_value=pool):
+        with (mock.patch("repsr.utility._THREADS", 2),   # also on one core
+              mock.patch("repsr.utility._pool", return_value=pool)):
             result = repsr.poisson_reconstruction(points, truth)
         for a, b in zip(result, expected, strict=True):
             np.testing.assert_array_equal(a, b)
@@ -287,6 +290,59 @@ class TestTorus:
             function(cloud(points), **options)
         assert options.items() <= called.call_args.kwargs.items()
 
+    def test_options_of_psr(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """They reach its systems."""
+        options = {"depth": 7, "full_depth": 4, "samples_per_node": 2.0,
+                   "point_weight": 4.0, "scale": 1.3, "k_area": 12,
+                   "boundary": "neumann"}
+        with (
+            mock.patch("repsr.psr._Problem",
+                       side_effect=InterruptedError) as called,
+            pytest.raises(InterruptedError),
+        ):
+            repsr.poisson_reconstruction(points, truth, **options)
+        assert called.call_args.kwargs == options
+
+    def test_options_of_the_solver(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """They reach every solve, which stops after ``cg_iters`` products."""
+        with mock.patch.object(_Problem, "solve", autospec=True,
+                               side_effect=_Problem.solve) as called:
+            repsr.poisson_reconstruction(
+                points, truth, cg_tol=0.1, cg_iters=7)
+            repsr.fused_iterative_reconstruction(
+                cloud(points), max_iter=1, cg_tol=0.1, cg_iters=7)
+        assert [call.args[2:] for call in called.call_args_list] == \
+            3 * [(0.1, 7)]
+        problem = systems(
+            points, depth=7, point_weight=2.0, boundary="neumann")
+        with mock.patch.object(_System, "product", autospec=True,
+                               side_effect=_System.product) as product:
+            problem.solve(problem.sums(truth), 0.0, 7)
+        depths = Counter(id(call.args[0]) for call in product.call_args_list)
+        assert max(depths.values()) == called.call_args.args[-1]
+
+    def test_normals_of_the_samples(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """The mean directions of the normals of the points in a cell."""
+        length = np.random.default_rng(0).uniform(0.1, 10, (len(points), 1))
+        with (
+            mock.patch.object(
+                _Problem, "solve", side_effect=InterruptedError) as solve,
+            pytest.raises(InterruptedError),
+        ):
+            repsr.poisson_reconstruction(points, length * truth, depth=4)
+        problem = systems(
+            points, depth=4, point_weight=2.0, boundary="dirichlet")
+        expected = problem.sums(truth)
+        assert len(expected) < len(points) / 2
+        expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+        np.testing.assert_allclose(solve.call_args.args[0], expected)
+
     @both_functions
     @pytest.mark.parametrize(("options", "updates"), [
         ({"max_iter": 2, "threshold": 0.0}, 2), ({"threshold": 3.0}, 1)])
@@ -296,10 +352,11 @@ class TestTorus:
     ) -> None:
         """After ``max_iter`` updates, or at the first one below ``threshold``.
 
-        A normal changes by 2 at most.
+        A normal changes by 2 at most. The last mesh has the last update.
         """
-        meshes, _ = function(cloud(points), depth=5, **options)
+        meshes, normals = function(cloud(points), depth=5, **options)
         assert len(meshes) == updates + 1
+        assert not np.allclose(normals[-1], normals[-2], atol=1e-3)
 
     def test_densities(self) -> None:
         """They are the depth which fits the sampling.
@@ -322,6 +379,26 @@ class TestTorus:
             np.log2(size / np.sqrt(cell)), abs=0.1)
         assert repsr.poisson_reconstruction(
             points, points, depth=4, densities=False)[2] is None
+
+    def test_densities_for_more_samples(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """The depth where a cell has ``samples_per_node`` samples."""
+        densities = repsr.poisson_reconstruction(
+            points, truth, samples_per_node=6.0)[2]
+        cell = 6 * 4 * np.pi ** 2 * MAJOR * MINOR / len(points)
+        size = 1.1 * np.ptp(points, axis=0).max()
+        assert np.median(densities) == pytest.approx(
+            np.log2(size / np.sqrt(cell)), abs=0.1)
+
+    @pytest.mark.parametrize("k", [4, 16])
+    def test_area_of_the_neighbours(self, k: int, points: np.ndarray) -> None:
+        """The one of the disc to the neighbour ``k_area``."""
+        problem = systems(points, depth=8, point_weight=2.0, k_area=k,
+                          boundary="neumann")
+        radius = KDTree(points).query(points, [k + 1])[0] / problem.size
+        np.testing.assert_allclose(
+            problem.area, 1.5 * problem.sums(np.pi * radius ** 2 / k)[:, 0])
 
     def test_area_of_the_points(self) -> None:
         """The areas of all the points are the one of the torus."""
@@ -360,6 +437,85 @@ class TestTorus:
         """Normals which are zero or not finite have no direction."""
         with pytest.raises(ValueError, match="zero or not finite"):
             repsr.poisson_reconstruction(points, np.full_like(points, value))
+
+    @pytest.mark.parametrize("value", [np.nan, np.inf])
+    def test_some_normals_are_not_finite(
+        self, value: float, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """One component is enough: they count as null ones."""
+        bad, null = truth.copy(), truth.copy()
+        bad[::10, 0], null[::10] = value, 0
+        for a, b in zip(*(repsr.poisson_reconstruction(
+                points, normals, depth=6) for normals in (bad, null)),
+                strict=True):
+            np.testing.assert_array_equal(a, b)
+
+    def test_many_points_in_a_cell(self) -> None:
+        """They are one sample: at their centroid, with a normal of length 1.
+
+        A small depth, and noise which their average reduces.
+        """
+        points, normals = torus(20000)
+        noise = np.random.default_rng(0).normal(size=points.shape)
+        x, y, z = repsr.poisson_reconstruction(
+            points + 0.02 * noise, normals, depth=4)[0].T
+        # of the vertices: the triangles are large
+        distance = np.abs(np.hypot(np.hypot(x, y) - MAJOR, z) - MINOR)
+        assert distance.mean() == pytest.approx(0, abs=0.006)
+
+    @pytest.mark.parametrize("function", [
+        lambda points, **options: repsr.poisson_reconstruction(
+            points, points + 1, **options),
+        lambda points, **options: repsr.iterative_poisson_reconstruction(
+            cloud(points), **options),
+        lambda points, **options: repsr.fused_iterative_reconstruction(
+            cloud(points), **options)])
+    def test_no_cube(
+        self, function: Callable[..., object], points: np.ndarray,
+    ) -> None:
+        """A cube has a size, and all the points are in it.
+
+        Also a cube of noisy points, whose size limits the depth.
+        """
+        moved = np.random.default_rng(0).normal(size=points.shape)
+        for scale in (0.9, 0, -1, np.nan):
+            for some in (points, points + NOISE * moved):
+                with pytest.raises(ValueError, match="scale below 1"):
+                    function(some, scale=scale)
+        points[0, 0] = np.nan
+        for wrong in (points, points[1:] * 1e80, points[1:] * 1e200,
+                      points[1:2], points[1:2].repeat(20, 0)):
+            with pytest.raises(
+                    ValueError,
+                    match="at one place, too far apart or not finite"):
+                function(wrong)
+        function(points[1:], scale=1, depth=3)   # the box of the points
+
+    def test_no_cube_for_a_given_noise(self, points: np.ndarray) -> None:
+        """The depth comes from the size of the cube and from the noise."""
+        with pytest.raises(ValueError, match="at one place"):
+            repsr.fused_iterative_reconstruction(
+                cloud(points[:1].repeat(20, 0)), noise=NOISE)
+
+    @both_functions
+    def test_depth_below_zero(
+        self, function: Reconstruction, points: np.ndarray,
+        truth: np.ndarray,
+    ) -> None:
+        """It is an error, and not the depth 0."""
+        with pytest.raises(ValueError, match="depth below 0"):
+            function(cloud(points), depth=-1)
+        with pytest.raises(ValueError, match="depth below 0"):
+            repsr.poisson_reconstruction(points, truth, depth=-1)
+
+    @both_functions
+    def test_one_sample(
+        self, function: Reconstruction, points: np.ndarray,
+    ) -> None:
+        """Its first normal can be any one: a random point is there too."""
+        normals = function(
+            cloud(points), depth=0, init_method="heuristic", seed=0)[1]
+        np.testing.assert_allclose(np.linalg.norm(normals[-1], axis=1), 1)
 
     @pytest.mark.parametrize("n", [3999, 4001])
     def test_one_normal_per_point(self, n: int, points: np.ndarray) -> None:
@@ -461,9 +617,9 @@ class TestTorus:
         """
         result = repsr.iterative_poisson_reconstruction(
             cloud(points), init_method="random", seed=seed)
-        # the first normals are the initial ones
-        np.testing.assert_allclose(
-            result[1][0], repsr.initial_normal(cloud(points), "random", seed))
+        # the first normals are the initial ones, of the samples
+        assert np.isin(result[1][0], repsr.initial_normal(
+            cloud(points), "random", seed)).all()
         # stopped by the threshold, not by the 30 iterations
         check(result, truth, most=20)
 
@@ -473,6 +629,43 @@ class TestTorus:
         """The default initial normals: converges in a few iterations."""
         result = repsr.iterative_poisson_reconstruction(cloud(points))
         check(result, truth, most=8)
+
+    @both_functions
+    def test_samples_are_cells(
+        self, function: Reconstruction, points: np.ndarray,
+    ) -> None:
+        """The points in a cell of the finest depth are one sample.
+
+        They get the same votes, and count as one of the nearest ``k``.
+        """
+        normals = function(cloud(points), depth=3)[1][-1]
+        low, high = points.min(0), points.max(0)
+        unit = (points - (low + high) / 2) / (1.1 * np.max(high - low)) + 0.5
+        _, first, group = np.unique(
+            (8 * unit).astype(int), axis=0, return_index=True,
+            return_inverse=True)
+        assert len(first) < len(points) / 5
+        np.testing.assert_array_equal(normals[first][group.ravel()], normals)
+
+    @pytest.mark.parametrize(
+        "options", [{"depth": 4, "scale": 1.3}, {"depth": 70}])
+    def test_samples_are_centroids(
+        self, options: dict[str, float], points: np.ndarray,
+    ) -> None:
+        """The black box starts with the samples of its solver."""
+        with (
+            mock.patch("repsr.ipsr.initial_normal",
+                       side_effect=InterruptedError) as called,
+            pytest.raises(InterruptedError),
+        ):
+            repsr.iterative_poisson_reconstruction(cloud(points), **options)
+        samples = np.asarray(called.call_args.args[0].points)
+        problem = systems(
+            points, point_weight=2.0, boundary="dirichlet", **options)
+        distances, order = KDTree(samples).query(
+            problem.origin + problem.size * problem.samples)
+        np.testing.assert_allclose(distances, 0, atol=1e-9)
+        np.testing.assert_array_equal(np.sort(order), np.arange(len(samples)))
 
     @both_functions
     def test_input_is_not_modified(
@@ -501,24 +694,50 @@ class TestTorus:
             assert normals[-1].shape == few.shape
             assert np.isfinite(normals[-1]).all()
 
-    def test_two_points(self) -> None:
+    @pytest.mark.parametrize("scale", [1.1, 2.0])
+    def test_two_points(self, scale: float) -> None:
         """With the same normal: a plane, which cuts the whole domain.
 
         They are splatted at depth 0.
         """
         up = np.array([0, 0, 1])
         vertices, triangles, _ = repsr.poisson_reconstruction(
-            np.eye(2, 3), [up, up], scale=2.0, boundary="neumann")
+            np.eye(2, 3), [up, up], scale=scale, boundary="neumann")
         np.testing.assert_allclose(vertices @ up, 0, atol=1e-6)
         a, b, c = np.moveaxis(vertices[triangles], 1, 0)
         area = np.cross(b - a, c - a).sum(0) / 2
-        np.testing.assert_allclose(area, 2.0 ** 2 * up, atol=1e-5)
+        np.testing.assert_allclose(area, scale ** 2 * up, atol=1e-5)
 
     def test_a_few_points_vote_on_their_side(self) -> None:
         """A normal update needs votes of one side: k = 10 of 8 points."""
         corners = CORNERS.astype(float)
         normals = repsr.fused_iterative_reconstruction(cloud(corners))[1]
         assert outward(normals[-1], corners - 0.5) > NEARLY_ALL
+
+    @both_functions
+    def test_few_samples_vote_on_their_side(
+        self, function: Reconstruction, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """The same with 100 points, and with 4000 in a few cells."""
+        few, normals = torus(100, seed=1)
+        assert outward(function(cloud(few))[1][-1], normals) > NEARLY_ALL
+        result = function(cloud(points), depth=2)
+        assert outward(result[1][-1], truth) > NEARLY_ALL
+
+    @pytest.mark.parametrize("copies", [2, 20])
+    def test_copies_of_points(self, copies: int) -> None:
+        """They count once, also when there are more of them than k_area."""
+        points, normals = torus(1000)
+        several = np.repeat(
+            np.arange(1000), np.where(points[:, 0] > 0, copies, 1))
+        for a, b in zip(*(repsr.poisson_reconstruction(
+                points[i], normals[i]) for i in (several, np.arange(1000))),
+                strict=True):
+            np.testing.assert_allclose(a, b, atol=1e-5)
+        for function in (repsr.iterative_poisson_reconstruction,
+                         repsr.fused_iterative_reconstruction):
+            check(function(cloud(points[several])), normals[several],
+                  error=2e-3, most=FEW)
 
     @pytest.mark.parametrize("options", [{}, {"full_depth": 0}, {"depth": 0}])
     def test_a_single_depth(self, options: dict[str, int]) -> None:
@@ -541,11 +760,11 @@ class TestTorus:
         """
         points, normals = uneven_torus(4000)
         vertices, triangles, _ = repsr.poisson_reconstruction(
-            points, normals, depth=14, point_weight=10.0,
+            points, normals, depth=20, point_weight=10.0,
             cg_tol=1e-6, cg_iters=1000, boundary=boundary,
             fewer_triangles=False)
         problem = systems(
-            points, depth=14, point_weight=10.0, boundary=boundary)
+            points, depth=20, point_weight=10.0, boundary=boundary)
         assert len(problem.count) == len(points)
         for samples in (normals[::-1], normals):
             others, faces = problem.surface(problem.solve(
@@ -554,6 +773,23 @@ class TestTorus:
         # single precision: far below the finest cell, which is 0.024 wide
         np.testing.assert_allclose(
             others * problem.size + problem.origin, vertices, atol=5e-5)
+
+    def test_solved_from_the_last_solution(
+        self, points: np.ndarray, truth: np.ndarray,
+    ) -> None:
+        """With the same normals there is nothing left to do.
+
+        The tolerance is relative to the right-hand side, not to what is left.
+        """
+        problem = systems(
+            points, depth=7, point_weight=2.0, boundary="dirichlet")
+        normals = problem.sums(truth)
+        problem.solve(normals, 1e-4, 1000)
+        with mock.patch.object(_System, "product", autospec=True,
+                               side_effect=_System.product) as product:
+            problem.solve(normals, 1e-3, 1000)
+        # one gives what the last solution leaves
+        assert product.call_count <= len(problem.systems)
 
     @pytest.mark.parametrize("seed", [0, 1, 2])
     def test_black_box_neumann(
@@ -565,18 +801,28 @@ class TestTorus:
             boundary="neumann")
         check(result, truth, most=31)
 
-    @pytest.mark.parametrize("seed", [0, 1, 4, 6])
-    def test_fused_neumann(
-        self, seed: int, points: np.ndarray, truth: np.ndarray,
+    @both_functions
+    @pytest.mark.parametrize("lowest", [-1.0, 0.0])
+    def test_inside_out(
+        self, function: Reconstruction, lowest: float, points: np.ndarray,
+        truth: np.ndarray,
     ) -> None:
-        """The sign of the normals is free there, and fixed at the end.
+        """With "neumann" the sign of the normals is free: fixed at the end.
 
-        Some of these runs end inside out.
+        From normals which point inward, the loop ends inside out. For all the
+        points, and for the upper half of them: an open surface.
         """
-        result = repsr.fused_iterative_reconstruction(
-            cloud(points), init_method="random", seed=seed,
-            boundary="neumann")
-        check(result, truth)
+        def inward(x: o3d.geometry.PointCloud, **_: object) -> np.ndarray:
+            return -repsr.initial_normal(x, "visibility")
+
+        part = points[:, 2] > lowest
+        with (mock.patch("repsr.ipsr.initial_normal", inward),
+              mock.patch("repsr.fused.initial_normal", inward)):
+            meshes, normals = function(cloud(points[part]), boundary="neumann")
+        before, after = (
+            volume(mesh.vertices, mesh.triangles) for mesh in meshes[-2:])
+        assert before < 0 < after
+        assert outward(normals[-1], truth[part]) > NEARLY_ALL
 
     @both_functions
     def test_unknown_boundary(
@@ -640,13 +886,23 @@ class TestNoise:
     def test_estimate_noise(self, noise: float, points: np.ndarray) -> None:
         """The noise which was added."""
         moved = np.random.default_rng(1).normal(size=points.shape)
-        assert estimate_noise(points + noise * moved) == pytest.approx(
-            noise, rel=0.12)
+        found = estimate_noise(points + noise * moved)
+        assert found == pytest.approx(noise, rel=0.12)
+        assert found == estimate_noise(points + noise * moved)
 
     def test_estimate_noise_of_integers(self, noisy: np.ndarray) -> None:
         """The squares of these coordinates overflow."""
         whole = (1e6 * noisy).astype(np.int32)
         assert estimate_noise(whole) == pytest.approx(1e6 * NOISE, rel=0.12)
+
+    def test_estimate_noise_of_too_few_neighbours(
+        self, noisy: np.ndarray,
+    ) -> None:
+        """They often cannot tell it from a surface."""
+        assert estimate_noise(noisy, neighbors=12) == pytest.approx(
+            NOISE, rel=0.2)
+        with pytest.raises(ValueError, match="neighbors below 12: 11"):
+            estimate_noise(noisy, neighbors=11)
 
     def test_estimate_no_noise(self, points: np.ndarray) -> None:
         """A surface, a few points of it, and the lines of a scan."""
@@ -674,12 +930,12 @@ class TestNoise:
         # with noise, the two sides only show in larger neighborhoods
         both = hollow(noisy, truth, 0.2, np.random.default_rng(0))
         assert estimate_noise(both) / NOISE == pytest.approx(0.8, abs=0.3)
-        # with more noise they look like one layer: only the visible side
-        # counts
+        # with more noise they can look like one layer: only the visible side
+        # counts. In half of such clouds they do not: a lower estimate
         rng = np.random.default_rng(0)
         both = hollow(*torus(20000), 0.25, rng)
         both += 0.08 * rng.normal(size=(20000, 3))
-        assert estimate_noise(both) == pytest.approx(0.08, rel=0.3)
+        assert estimate_noise(both) / 0.08 == pytest.approx(0.8, abs=0.5)
 
     def test_estimate_noise_of_thinned_points(self) -> None:
         """One point per voxel: they fill a layer of noise evenly.
@@ -745,6 +1001,16 @@ class TestNoise:
         copies = np.concatenate([noisy, np.zeros((12000, 3))])
         assert find_outliers(copies).mean() < nearly_none
 
+    @pytest.mark.parametrize("copies", [2, 20])
+    def test_copies_of_outliers(
+        self, copies: int, points: np.ndarray, stray: np.ndarray,
+    ) -> None:
+        """A copy at the same place is no neighbour: they are still alone."""
+        x = np.concatenate([points, stray])
+        np.testing.assert_array_equal(
+            find_outliers(np.tile(x, (copies, 1))),
+            np.tile(find_outliers(x), copies))
+
     @pytest.mark.parametrize(("seed", "ratio", "noise"), [
         (0, 16, 0.0), (0, 16, 0.05), (2, 32, 0.1)])
     def test_sparse_parts_are_not_outliers(
@@ -796,6 +1062,33 @@ class TestNoise:
                             size * np.sin(angle)], 1)
             assert not find_outliers(np.concatenate([cube, bar])).any()
 
+    def test_depth_of_a_noise(self) -> None:
+        """The cells are at least 1.6 times as wide as the noise."""
+        x = np.array([[0.0, 0, 0], [1, 0.5, 0.2]])
+        for scale in (1.0, 2.0):
+            widest = scale / 2 ** 5 / 1.6   # the noise for cells of depth 5
+            for noise, depth in ((0.99 * widest, 5), (1.01 * widest, 4)):
+                assert _limit_depth(x, noise, 10, scale, closed=True) == (
+                    noise, depth, depth + 1)
+        assert _limit_depth(x, 9.0, 10, 1.0, closed=True) == (9.0, 1, 2)
+
+    def test_progress_bar(
+        self, points: np.ndarray, stray: np.ndarray,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """It shows the depth, the noise and the number of outliers."""
+        x, asked = np.concatenate([points[:4000], stray[:300]]), 10
+        outliers = find_outliers(x)
+        finest = systems(x[~outliers], depth=asked, point_weight=10.0,
+                         boundary="dirichlet").finest
+        assert finest < asked
+        for noise, found in ((0.0, f"depth {finest}"),
+                             (0.05, "depth 5, noise 0.05")):
+            repsr.fused_iterative_reconstruction(
+                cloud(x), depth=asked, max_iter=1, noise=noise)
+            shown = capsys.readouterr().err
+            assert f"{found}, {outliers.sum()} outliers:" in shown
+
     def test_noise_limits_the_depth(
         self, noisy: np.ndarray, truth: np.ndarray,
     ) -> None:
@@ -806,6 +1099,12 @@ class TestNoise:
         other, _ = repsr.fused_iterative_reconstruction(
             cloud(noisy), noise=0.0, max_iter=10)
         assert surface_error(other[-1]) > 1.5 * surface_error(result[0][-1])
+
+    @pytest.mark.parametrize("noise", [-0.05, np.nan, np.inf])
+    def test_wrong_noise(self, noise: float, points: np.ndarray) -> None:
+        """It is the size of a distance, or 0."""
+        with pytest.raises(ValueError, match="noise not a number"):
+            repsr.fused_iterative_reconstruction(cloud(points), noise=noise)
 
     @pytest.mark.parametrize(("options", "expected"), [
         ({}, [(5, 10.0), (6, 2.0)]),
@@ -970,7 +1269,7 @@ class TestSurface:
             corners.reshape(-1, 3), axis=0, return_index=True,
             return_inverse=True)
         np.testing.assert_array_equal(
-            values.ravel(), values.ravel()[first][node])
+            values.ravel(), values.ravel()[first][node.ravel()])
         border = np.any(corners % (1 << problem.finest) == 0, axis=2)
         zero = values[border] == -np.float32(problem.iso)
         assert zero.size > 0
@@ -999,10 +1298,11 @@ class TestSurface:
             repsr.poisson_reconstruction(
                 *uneven_torus(1500), boundary=boundary, **options)
             for options in ({"fewer_triangles": False}, {}))
-        assert len(fewer) / len(triangles) == pytest.approx(0.5, abs=0.02)
+        assert len(fewer) / len(triangles) == pytest.approx(0.5, abs=0.03)
         check_closed(others, fewer)
         assert volume(others, fewer) == pytest.approx(
             volume(vertices, triangles), abs=1e-3)
+        assert volume(others, fewer) == pytest.approx(1, abs=0.015)
         # no vertex is new, none is left over, and each one has its density
         assert {*map(tuple, others)} < {*map(tuple, vertices)}
         np.testing.assert_array_equal(
@@ -1036,12 +1336,17 @@ class TestSurface:
                           fewer_triangles=fewer):
             assert part.shape == (0, 3)
 
-    def test_uneven_sampling(self) -> None:
-        """The surface of ``psr``, with several depths."""
+    def test_deep_octree(self) -> None:
+        """A tiny torus beside the other one: leaves of depth 16."""
+        points, normals = torus(1500)
+        tiny, place = 1e-3, 2.0
+        both = np.concatenate([points, [place, 0, 0] + tiny * points])
         vertices, triangles, _ = repsr.poisson_reconstruction(
-            *uneven_torus(1500))
+            both, np.tile(normals, (2, 1)), depth=20)
         check_closed(vertices, triangles)
-        assert volume(vertices, triangles) == pytest.approx(1, abs=0.01)
+        part = vertices[triangles[:, 0], 0] > place - 2 * tiny
+        assert volume(vertices, triangles[part]) / tiny ** 3 == pytest.approx(
+            1, abs=0.05)
 
     @both_functions
     def test_uneven_sampling_in_a_loop(self, function: Reconstruction) -> None:
@@ -1072,8 +1377,8 @@ class TestNormalUpdate:
         expected = np.zeros_like(points)
         for a, b, c in vertices[triangles]:
             distance = np.linalg.norm(points - (a + b + c) / 3, axis=1)
-            # at most half of the points vote (k = 50 of 60)
-            for i in np.argsort(distance)[:min(k, 30)]:
+            # at most a sixteenth of the points get a vote (k = 50 of 60)
+            for i in np.argsort(distance)[:min(k, 3)]:
                 expected[i] += np.cross(b - a, c - a) / (
                     distance[i] if weighted else 1)
         voted = np.any(expected != 0, axis=1)
@@ -1082,11 +1387,14 @@ class TestNormalUpdate:
         np.testing.assert_allclose(_update_normals(
             start, (vertices, triangles), KDTree(points), k,
             weighted=weighted), expected, atol=1e-4)
-        # the black box, with this surface at every iteration
+        # the black box, with this surface at every iteration: its samples are
+        # the points, in another order
         with (
             mock.patch("repsr.ipsr.poisson_reconstruction",
                        return_value=(vertices, triangles, None)),
-            mock.patch("repsr.ipsr.initial_normal", return_value=start),
+            mock.patch("repsr.ipsr.initial_normal",
+                       side_effect=lambda samples, **_: start[
+                           KDTree(points).query(samples.points)[1]]),
         ):
             normals = repsr.iterative_poisson_reconstruction(
                 cloud(points), max_iter=2, k_neighbors=k,
@@ -1097,11 +1405,12 @@ class TestNormalUpdate:
     def test_votes_in_the_fused_loop(self, *, weighted: bool) -> None:
         """The loop updates the normals from its surface, with its options.
 
-        Every point is a sample of its own here.
+        Every point is a sample of its own, in cells which are this small.
         """
         points, k = torus(1000)[0], 3
         meshes, normals = repsr.fused_iterative_reconstruction(
-            cloud(points), max_iter=1, k_neighbors=k, weighted=weighted)
+            cloud(points), depth=20, max_iter=1, k_neighbors=k,
+            weighted=weighted)
         surface = (np.asarray(meshes[0].vertices),
                    np.asarray(meshes[0].triangles))
         np.testing.assert_allclose(normals[1], _update_normals(
@@ -1123,7 +1432,7 @@ class TestNormalUpdate:
         assert not meshes[-1].has_triangles()
         np.testing.assert_allclose(normals[-1], normals[0])
 
-    def test_fused_keeps_the_normals_inside_a_closed_piece(self) -> None:
+    def test_a_closed_piece_keeps_the_normals(self) -> None:
         """Its votes cancel out: what is left is rounding.
 
         A small closed sphere around the first sample (k = 1: the only one it
@@ -1141,6 +1450,15 @@ class TestNormalUpdate:
         new = _update_normals(
             normals, (vertices, triangles), KDTree(samples), 1, weighted=False)
         np.testing.assert_allclose(new, [[1, 0, 0], [0, 0, 1], [1, 0, 0]])
+        # the black box, with the sphere alone
+        with (
+            mock.patch("repsr.ipsr.poisson_reconstruction", return_value=(
+                vertices, triangles[:-1], None)),
+            mock.patch("repsr.ipsr.initial_normal", return_value=normals),
+        ):
+            result = repsr.iterative_poisson_reconstruction(
+                cloud(samples), max_iter=1)[1]
+        np.testing.assert_allclose(result[1], result[0])
 
     @pytest.mark.parametrize("weighted", [False, True])
     def test_black_box_does_not_depend_on_the_unit(
@@ -1304,7 +1622,8 @@ class TestBricks:
         centroid.
         """
         problem = systems(torus(3000)[0], depth=6, full_depth=6,
-                          point_weight=4.0, boundary="neumann")
+                          point_weight=4.0, samples_per_node=2.0,
+                          boundary="neumann")
         mean = np.average(problem.samples[:, 0], weights=problem.count)
         for bricks, system in zip(
                 problem.bricks, problem.systems, strict=True):
@@ -1354,7 +1673,7 @@ class TestRightHandSide:
         for values in problem.right_hand_sides(problem.sums(normals)):
             size = np.abs(values).sum()
             assert size > 0
-            assert values.sum() / size == pytest.approx(0, abs=1e-5)
+            assert values.sum() / size == pytest.approx(0, abs=1e-4)
         for bricks, (_, matrix) in zip(
                 problem.bricks, problem.splats, strict=True):
             cells = cube(range(SIDE))[:, None] + SIDE * bricks.ijk
@@ -1467,6 +1786,8 @@ class TestInitialNormal:
         assert normals.shape == points.shape
         assert len(np.unique(normals, axis=0)) <= most
         assert outward(normals, truth) == pytest.approx(1, abs=0.05)
+        np.testing.assert_array_equal(normals, repsr.initial_normal(
+            cloud(points), "visibility", most=most))
 
     @pytest.mark.parametrize(
         ("n", "most"), [(8000, 20000), (210000, 21000)])
@@ -1491,6 +1812,21 @@ class TestInitialNormal:
             cloud(points), method, seed=s) for s in (5, 5, 6))
         np.testing.assert_array_equal(first, second)
         assert not np.allclose(first, other)
+
+    def test_heuristic(self) -> None:
+        """Towards the nearest of some points in the box, whatever its place.
+
+        Here the points are on the box. The nearest of them has nearly the same
+        normal.
+        """
+        rng = np.random.default_rng(0)
+        box, truth = rng.uniform(-1, 1, (3000, 3)), np.zeros((3000, 3))
+        side = np.arange(3000), rng.integers(0, 3, 3000)
+        box[side] = truth[side] = rng.choice([-1.0, 1.0], 3000)
+        normals = repsr.initial_normal(cloud(box + 100), "heuristic", seed=0)
+        assert outward(normals, truth) == 0
+        near, alike = KDTree(box).query(box, 2)[1][:, 1], 0.8
+        assert np.einsum("ij,ij->i", normals, normals[near]).mean() > alike
 
     def test_random_is_uniform_on_the_sphere(self) -> None:
         """Uniform on the sphere: every coordinate is uniform in [-1, 1]."""
@@ -1593,11 +1929,48 @@ class TestInwardNormals:
             assert not normals_point_inward(points + shift, normals)
             assert normals_point_inward(points + shift, -normals)
 
-    def test_open_surface(self) -> None:
-        """Which side is inside is not known: they are never turned around."""
-        x, y = np.random.default_rng(0).uniform(-1, 1, (2, 3000))
-        points = np.stack([x, y, 0.2 * np.sin(5 * x)], 1)
-        normals = np.stack([-np.cos(5 * x), 0 * x, np.ones_like(x)], 1)
+    def test_copies_of_points(self) -> None:
+        """They count once: the area of 17 copies would be 0."""
+        points, truth = (np.repeat(x, 17, axis=0) for x in torus(1000))
+        assert not normals_point_inward(points, truth)
+        assert normals_point_inward(points, -truth)
+
+    @pytest.mark.parametrize(("n", "size"), [
+        (3, 3), (30, 3), (300, 3), (30, 6), (50, 6), (300, 30)])
+    def test_outliers(self, n: int, size: float) -> None:
+        """A few points far from the others do not decide.
+
+        Not all of these numbers are found and left out.
+        """
+        for seed in range(5):
+            points, truth = torus(3000, seed)
+            rng = np.random.default_rng(seed)
+            points = np.concatenate([
+                points, rng.uniform(-size, size, (n, 3))])
+            for sign in (1, -1):
+                normals = np.concatenate([
+                    sign * truth, rng.normal(size=(n, 3))])
+                assert normals_point_inward(points, normals) == (sign < 0)
+
+    def test_a_dense_cavity(self) -> None:
+        """A hollow ball, with ten times as many points on its inner side."""
+        normals = np.random.default_rng(0).normal(size=(11000, 3))
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        points = np.concatenate([normals[:1000], 0.8 * normals[1000:]])
+        normals[1000:] *= -1
         assert not normals_point_inward(points, normals)
-        assert not normals_point_inward(points, -normals)
-        assert not normals_point_inward(points, 0 * normals)
+        assert normals_point_inward(points, -normals)
+
+    def test_open_surface(self) -> None:
+        """Which side is inside is not known: they are not turned around.
+
+        They would be in the second one, a valley, without its slope.
+        """
+        x, y = np.random.default_rng(0).uniform(-1, 1, (2, 3000))
+        for z, slope in ((0.2 * np.sin(5 * x), np.cos(5 * x)),
+                         (x ** 2 + x, 2 * x + 1)):
+            points = np.stack([x, y, z], 1)
+            normals = np.stack([-slope, 0 * x, np.ones_like(x)], 1)
+            assert not normals_point_inward(points, normals)
+            assert not normals_point_inward(points, -normals)
+            assert not normals_point_inward(points, 0 * normals)

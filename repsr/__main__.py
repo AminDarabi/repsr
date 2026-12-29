@@ -37,7 +37,7 @@ class RePSR(CLI):
             command.parser_handler(
                 subparsers.add_parser(
                     command.__name__.lower(),
-                    help=(command.__doc__ or "").splitlines()[0],
+                    help=(command.__doc__ or " ").splitlines()[0],
                 ),
             )
 

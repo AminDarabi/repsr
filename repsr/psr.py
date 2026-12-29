@@ -52,8 +52,9 @@ are in double precision, which large coordinates, e.g. the ones of a map, need.
 Known differences from the C++ code: the density comes from k-NN instead of
 a splatted kernel density, linear systems are solved by conjugate gradients
 instead of Gauss-Seidel, the active nodes are those within two cells of the
-samples, and the boundary condition is Dirichlet by default (as iPSR; Neumann
-in PoissonRecon and Open3D).
+samples, the vertices are interpolated linearly (as with its option
+``--linearFit``), and the boundary condition is Dirichlet by default (as iPSR;
+Neumann in PoissonRecon and Open3D).
 
 Example:
 -------
@@ -90,7 +91,7 @@ from repsr.bricks import (
     in_blocks,
     place_around,
 )
-from repsr.utility import Boundary, normals_point_inward
+from repsr.utility import LARGEST, Boundary, normals_point_inward
 
 # ---- Points and the functions of a grid ----
 
@@ -487,6 +488,27 @@ def _fill(
 
 # ---- The reconstruction ----
 
+def _to_cube(
+    points: np.ndarray, scale: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Map the points into the unit cube.
+
+    Returns them, and the lowest corner and the side of the cube around them:
+    ``scale`` times as wide as their bounding box.
+    """
+    if not scale >= 1:   # some points would be outside
+        error_message = f"scale below 1: {scale}"
+        raise ValueError(error_message)
+    low, high = points.min(0), points.max(0)
+    size = (high - low).max() * scale
+    if not 0 < size < LARGEST:
+        error_message = \
+            f"points at one place, too far apart or not finite: {size}"
+        raise ValueError(error_message)
+    origin = (low + high) / 2 - size / 2
+    return (points - origin) / size, origin, size
+
+
 class _Problem:
     """The reconstruction of some points, for any normals.
 
@@ -504,42 +526,43 @@ class _Problem:
         if boundary not in ("neumann", "dirichlet"):
             error_message = f"Unknown boundary: {boundary}"
             raise ValueError(error_message)
+        if depth < 0:
+            error_message = f"depth below 0: {depth}"
+            raise ValueError(error_message)
 
-        # Map the points into the unit cube.
-        low, high = points.min(0), points.max(0)
-        self.size = (high - low).max() * scale
-        self.origin = (low + high) / 2 - self.size / 2
-        x = (points - self.origin) / self.size
+        x, self.origin, self.size = _to_cube(points, scale)
 
-        # Area of each sample from its k nearest neighbours (sampling density).
-        self.tree = cKDTree(x)
-        self.k = min(k_area, len(x) - 1)
+        # In the order of the keys, the points in a cell of any depth follow
+        # each other. The copies of a point (in a cell of depth 20) count once.
+        key = _morton(_cells(x, 1 << 20), 20)
+        self.order = np.argsort(key, kind="stable")
+        key = key[self.order]
+        first = np.flatnonzero(np.diff(key, prepend=-1))
+        x, key = x[self.order[first]], key[first]
+
+        # Area of each point from its k nearest neighbours (sampling density).
+        self.tree, self.k = cKDTree(x), min(k_area, len(x) - 1)
         area = np.pi / self.k * self.tree.query(
             x, [self.k + 1], workers=-1)[0][:, 0] ** 2 \
             if self.k > 0 else np.ones(len(x))
 
-        depth = min(depth, 20)   # there are no keys for deeper cells
-
         # Merge the points falling in the same finest cell (as PoissonRecon).
-        # In the order of the keys, the samples in a cell of any depth follow
-        # each other.
-        key = _morton(_cells(x, 1 << depth), depth)
-        self.order = np.argsort(key, kind="stable")
-        key = key[self.order]
-        self.start = np.flatnonzero(np.diff(key, prepend=-1))
-        count = np.diff(self.start, append=len(x))
-        key = key[self.start]
-        self.group = np.empty(len(x), dtype=np.int64)
-        self.group[self.order] = np.repeat(np.arange(len(count)), count)
-        self.count = count.astype(np.float64)
-        self.samples = self.sums(x) / count[:, None]
+        depth = min(depth, 20)   # there are no keys for deeper cells
+        key >>= 3 * (20 - depth)
+        start = np.flatnonzero(np.diff(key, prepend=-1))
+        key, self.start = key[start], first[start]
+        self.group = np.empty(len(points), dtype=np.int64)
+        self.group[self.order] = np.repeat(
+            np.arange(len(start)), np.diff(self.start, append=len(points)))
+        self.count = np.diff(start, append=len(x)).astype(np.float64)
+        self.samples = np.add.reduceat(x, start) / self.count[:, None]
         # times samples_per_node: ``area / count`` is the area of a cell which
         # holds that many points
-        self.area = samples_per_node * self.sums(area)
+        self.area = samples_per_node * np.add.reduceat(area, start)
 
         # Splatting depth: where a cell holds samples_per_node samples, split
         # between the two nearest depths; no refinement beyond it.
-        level = np.clip(-np.log(np.maximum(self.area / count, 1e-99)) /
+        level = np.clip(-np.log(np.maximum(self.area / self.count, 1e-99)) /
                         np.log(4), 0, depth)
         top = np.ceil(level).astype(np.int64)
         part = 1 - (top - level)
@@ -774,7 +797,8 @@ def poisson_reconstruction(  # noqa: PLR0913
     Parameters
     ----------
     points : np.ndarray
-        ``(n, 3)`` sample positions
+        ``(n, 3)`` sample positions (copies of a point count once, but all
+        their normals count in the mean normal of a cell)
     normals : np.ndarray
         ``(n, 3)`` outward normals (need not be unit length)
     depth : int, optional
@@ -785,19 +809,22 @@ def poisson_reconstruction(  # noqa: PLR0913
         Depths up to this one are complete grids, by default 5
     samples_per_node : float, optional
         Number of samples per octree cell at the splatting depth, by default
-        1.5 (as Open3D)
+        1.5 (as Open3D). With the "dirichlet" boundary not below 0.5: the
+        function rises by about this number, from 0 outside, and has to pass
+        1/2 at the points
     point_weight : float, optional
         Screening weight alpha, by default 2.0 (as Open3D / PoissonRecon
         with first-order elements; iPSR uses 10)
     scale : float, optional
-        Ratio between the reconstruction cube and the bounding box,
-        by default 1.1
+        Ratio between the reconstruction cube and the bounding box, at least
+        1, by default 1.1
     k_area : int, optional
         Neighbours used to estimate the area of each sample, by default 16
     cg_tol, cg_iters : float, int, optional
         Relative tolerance (at least 1e-5) and maximum iterations of the
-        conjugate gradient solve of every depth (PoissonRecon also solves
-        approximately, with 8 Gauss-Seidel sweeps per depth)
+        conjugate gradient solve of every depth, by default 1e-3 and 100
+        (PoissonRecon also solves approximately, with 8 Gauss-Seidel sweeps
+        per depth)
     boundary : {"dirichlet", "neumann"}, optional
         Boundary condition of the indicator function on the reconstruction
         cube, by default "dirichlet" (zero, as iPSR: the surface is closed, and
@@ -819,7 +846,16 @@ def poisson_reconstruction(  # noqa: PLR0913
         Vertices ``(v, 3)``, triangles ``(f, 3)`` with outward orientation
         (a closed surface, except where it leaves the reconstruction cube),
         and the octree depth where a cell holds ``samples_per_node`` samples,
-        at every vertex (to trim low density regions, as Open3D's densities).
+        at every vertex (to trim low density regions, as Open3D's densities;
+        None without ``densities``).
+
+    Raises
+    ------
+    ValueError
+        When there are not as many normals as points, when all the normals are
+        zero or not finite, when a point is not finite, when all the points are
+        at one place, when the ``depth`` is below 0 or the ``scale`` below 1,
+        or when the ``boundary`` is unknown
 
     """
     points = np.asarray(points, dtype=np.float64)
@@ -878,10 +914,11 @@ class PSR(_SolverCLI):
                      "oriented points; ipsr and fused do not)")
         if args.boundary == "dirichlet" and normals_point_inward(
                 np.asarray(points.points), normals):
-            sys.stderr.write(
-                "repsr: the normals point inward, they are turned around "
-                "(to keep them, e.g. for a room seen from inside, use "
-                "--boundary neumann)\n")
+            if sys.stderr:   # there is none without a console
+                sys.stderr.write(
+                    "repsr: the normals point inward, they are turned around "
+                    "(to keep them, e.g. for a room seen from inside, use "
+                    "--boundary neumann)\n")
             normals = -normals
         vertices, triangles, _ = cls.function(
             np.asarray(points.points), normals,

@@ -20,7 +20,7 @@ pip install git+https://github.com/AminDarabi/repsr
 |---|---|
 | [`repsr fused`](https://github.com/AminDarabi/repsr/blob/main/repsr/fused.py) | For points without normals. A faster iPSR, with the loop inside the solver, which also handles noise and outliers. **Start with this one.** |
 | [`repsr ipsr`](https://github.com/AminDarabi/repsr/blob/main/repsr/ipsr.py) | For points without normals. It runs PSR in a loop and estimates the normals on the way. |
-| [`repsr psr`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) | For points with normals. Screened PSR, with the same discretization as the official C++ code. |
+| [`repsr psr`](https://github.com/AminDarabi/repsr/blob/main/repsr/psr.py) | For points with normals which point outward. Screened PSR, with the same discretization as the official C++ code. |
 
 Each one is in one Python file which you can read and change. All three use the solver in `psr.py`, and its grids are in [one more file](https://github.com/AminDarabi/repsr/blob/main/repsr/bricks.py).
 
@@ -32,7 +32,7 @@ Each one is in one Python file which you can read and change. All three use the 
 repsr fused points.ply
 ```
 
-This saves the mesh in `out/mesh.ply`, and the points with their normals in `out/normals.ply`. You need Python 3.10 or later.
+This saves the mesh in `out/mesh.ply`, and the points with their normals in `out/normals.ply`. You need Git and Python 3.10 to 3.14: Open3D, which repsr uses, is not available for newer versions yet. On Linux without a desktop, Open3D also needs `sudo apt-get install libegl1 libgl1 libgomp1 libx11-6`.
 
 ### In Python
 
@@ -81,12 +81,12 @@ On clean points, `fused` gives about the same surface as `ipsr`, but it builds t
 
 | | | `ipsr` | `fused` |
 |---|---|---|---|
-| 20 scans, clean and noisy | Overlap with the true shape (IoU) | 82.6% | 82.8% |
-| | Mean time on a laptop | 3.8 s | 0.8 s |
+| 20 scans, clean and noisy | Overlap with the true shape (IoU) | 82.5% | 82.8% |
+| | Mean time on a laptop | 4.4 s | 1.0 s |
 | 10 scans with outliers | Overlap with the true shape (IoU) | 21% | 88% |
-| 19 clouds with high noise | Normals on the correct side | 90.8% | 94.5% |
+| 19 clouds with high noise | Normals on the correct side | 80.0% | 94.5% |
 
-On the noisy clouds, `ipsr` got the depth which `fused` found. Thin walls with few points are reconstructed badly by both. The [technical report](report.html) has all the results, how they were measured, and the limits. Its times are still the ones of version 0.3.1.
+Both ran with their default options. On noisy points, the cells of `ipsr` are smaller than the noise, and it needs all its 30 iterations. With the depth which `fused` found and `-fpw 2`, `ipsr` reaches 94.2% on the 19 clouds, but you have to find these options yourself. Thin walls with few points are reconstructed badly by both. The [technical report](report.html) has all the results, how they were measured, and the limits.
 
 ## How iPSR works
 

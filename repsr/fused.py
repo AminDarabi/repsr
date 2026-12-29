@@ -12,7 +12,8 @@ inside :mod:`repsr.psr`:
 
 * Everything that depends only on the point positions is built once: the
   samples and their density, the octree, the linear systems, the matrices
-  which splat the normals, and the KD-trees. An iteration calculates the
+  which splat the normals, and the KD-trees. (Once more for the final mesh,
+  when it has another depth or screening weight.) An iteration calculates the
   right-hand sides for its normals, re-solves with conjugate gradients
   started from the previous solution, extracts the surface and updates the
   normals.
@@ -46,9 +47,10 @@ import open3d as o3d
 import tqdm
 from scipy.spatial import cKDTree
 
+from repsr._solver import number
 from repsr.bricks import in_blocks
 from repsr.ipsr import IPSR
-from repsr.psr import _Problem, _rows
+from repsr.psr import _Problem, _rows, _to_cube
 from repsr.utility import (
     Boundary,
     InitMethod,
@@ -86,8 +88,8 @@ def _update_normals(
             np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     centres, face_normals = map(np.concatenate, zip(
         *in_blocks(block, len(triangles), 1 << 13), strict=True))
-    # with most of the samples, the votes of all the sides cancel out
-    k = min(k, max(tree.n // 2, 1))
+    # with a larger part of the samples, the votes of several sides mix
+    k = min(k, max(tree.n // 16, 1))
     distances, neighbors = (
         a.reshape(-1, k) for a in tree.query(centres, k, workers=-1))
     scale = 1.0 / (distances + 1e-6) if weighted else np.ones_like(distances)
@@ -113,6 +115,9 @@ def _limit_depth(
     """
     if noise is None:
         noise = estimate_noise(x, closed=closed)
+    elif not 0 <= noise < np.inf:
+        error_message = f"noise not a number of at least 0: {noise}"
+        raise ValueError(error_message)
     final_depth = depth
     if noise > 0:
         cells = np.ptp(x, axis=0).max() * scale / (1.6 * noise)
@@ -159,18 +164,20 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
     depth : int, optional
         Maximum octree depth, by default 10 (sparse regions stop earlier)
     k_neighbors : int, optional
-        Number of samples every face votes for, by default 10
+        Number of samples every face votes for, by default 10 (at most a
+        sixteenth of them)
     threshold : float, optional
         The loop stops when the average of the largest normal changes (see
         ``stop_fraction``) is below it, by default 0.175 (as iPSR; a smaller
-        one costs more iterations for the same result, and is never reached on
-        noisy points)
+        one costs more iterations for about the same result, and may never be
+        reached on noisy points)
     init_method : {"random", "estimate", "heuristic", "visibility"}, optional
         Initial normals, by default "visibility" (the one of iPSR: about the
         same result as from random ones, in fewer iterations, and the same
         at every run). For open surfaces, see ``boundary``
     weighted : bool, optional
-        Divide the face normals by their distance to the samples
+        Divide the face normals by their distance to the samples, by default
+        False (as iPSR)
     point_weight : float, optional
         Screening weight, by default 10 (as iPSR)
     final_point_weight : float, optional
@@ -189,7 +196,7 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         of a surface which is seen from both sides say nothing
     scale : float, optional
         Ratio between the reconstruction cube and the bounding box of the
-        points, by default 1.1
+        points, at least 1, by default 1.1
     seed : int, optional
         Seed of the random and heuristic initial normals, by default None
         (not reproducible)
@@ -215,14 +222,23 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
     -------
     tuple[list[o3d.geometry.TriangleMesh], list[np.ndarray]]
         The mesh of every iteration (the last one is reconstructed with the
-        final normals, with about half as many triangles) and the normals of
-        the input points used for it
+        final normals: with about half as many triangles, or, for noisy
+        points, one depth finer and with more of them) and the normals of the
+        input points used for it
+
+    Raises
+    ------
+    ValueError
+        When ``scale``, ``stop_fraction``, ``noise``, ``init_method`` or
+        ``boundary`` is none of the values above, when ``depth`` is below 0,
+        when a point is not finite, or when all the points are at one place
 
     """
     if not 0 < stop_fraction <= 1:
         error_message = f"stop_fraction not in (0, 1]: {stop_fraction}"
         raise ValueError(error_message)
     x = np.asarray(points.points, dtype=np.float64)
+    _to_cube(x, scale)   # an error if there is none, before all the rest
     outliers = np.zeros(len(x), dtype=bool) if keep_outliers else \
         find_outliers(x)
     # the point of the others from which every point takes its normal
@@ -295,7 +311,7 @@ class Fused(IPSR):
         super().parser_handler(parser)
         parser.add_argument(
             "--noise",
-            type=float, default=cls.default("noise"),
+            type=number(float, 0), default=cls.default("noise"),
             help="Standard deviation of the noise of the points, in their "
             "unit; it limits the depth of the iterations and the screening "
             "of the final mesh, 0 for no limit (default: estimated from the "

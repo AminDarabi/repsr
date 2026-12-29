@@ -24,13 +24,17 @@ pdoc = ["pdoc>=16,<17"]
 test = ["pytest>=8.4"]
 
 [project.urls]
-Homepage = "https://github.com/AminDarabi/repsr"
+Homepage = "https://amindarabi.github.io/repsr/"
+Repository = "https://github.com/AminDarabi/repsr"
 
 [project.scripts]
 repsr = "repsr.__main__:RePSR.start"
 
 [tool.setuptools]
 packages = ["repsr"]
+
+[tool.setuptools.package-data]
+repsr = ["README.md"]   # the docstring of the package includes it
 
 [tool.setuptools.dynamic]
 version = { attr = "repsr.__version__" }

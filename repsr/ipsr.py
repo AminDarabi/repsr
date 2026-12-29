@@ -11,6 +11,9 @@ the normals of the points and reconstructs the surface using the Poisson
 reconstruction algorithm. The function returns a list of meshes and normals
 for each iteration.
 
+As in iPSR, the loop works with samples: the points in the same cell of the
+finest depth are merged, and the triangles vote for these samples.
+
 Example:
 -------
 The following example demonstrates how to use the function to perform \
@@ -35,8 +38,9 @@ import open3d as o3d
 import scipy as sp
 import tqdm
 
-from repsr._solver import _SolverCLI
-from repsr.psr import _rows, poisson_reconstruction
+from repsr._solver import _SolverCLI, fraction, number
+from repsr.bricks import encode
+from repsr.psr import _cells, _rows, _to_cube, poisson_reconstruction
 from repsr.utility import (
     Boundary,
     InitMethod,
@@ -78,16 +82,18 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
     depth : int, optional
         Depth of the Poisson octree, by default 10
     k_neighbors : int, optional
-        Number of neighbors to consider, by default 10
+        Number of samples every triangle votes for, by default 10 (at most a
+        sixteenth of them)
     threshold : float, optional
         The iterations stop when the average of the largest normal changes
         (see ``stop_fraction``) is below it, by default 0.175 (as iPSR)
     init_method : {"random", "estimate", "heuristic", "visibility"}, optional
         Method to estimate initial normals, by default "visibility" (the
-        one of iPSR; random ones need more iterations, and can fail with the
-        "neumann" boundary)
+        one of iPSR; random ones need more iterations, and can fail on noisy
+        points or with the "neumann" boundary)
     weighted : bool, optional
-        Divide the face normals by their distance to the points
+        Divide the face normals by their distance to the samples, by default
+        False (as iPSR)
     point_weight : float, optional
         Screening weight of the Poisson reconstruction, by default 10
         (the value used by the original iPSR)
@@ -98,9 +104,10 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         (iPSR, section 6.2); on clean points it loses detail
     scale : float, optional
         Ratio between the reconstruction cube and the bounding box of the
-        points, by default 1.1
+        points, at least 1, by default 1.1
     seed : int, optional
-        Seed of the initial normals, by default None (not reproducible)
+        Seed of the random and heuristic initial normals, by default None
+        (not reproducible)
     boundary : {"dirichlet", "neumann"}, optional
         Boundary condition of :func:`repsr.psr.poisson_reconstruction`, by
         default "dirichlet" (as iPSR: the outside is outside, and the loop
@@ -108,7 +115,7 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         of the normals free, and is for open surfaces which span the points,
         e.g. a terrain. Start from ``init_method="estimate"`` then
     stop_fraction : float, optional
-        Part of the points, the ones whose normals change the most, over which
+        Part of the samples, the ones whose normals change the most, over which
         the stopping rule averages, by default 0.001 (0.1%, as iPSR). With a
         larger one the iterations stop earlier: 0.01 is faster with about the
         same result, much larger ones often stop too early
@@ -121,24 +128,41 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         about half as many triangles, and oriented outward (with the "neumann"
         boundary, the solver leaves the global sign of the normals free)
 
+    Raises
+    ------
+    ValueError
+        When ``scale``, ``stop_fraction``, ``init_method`` or ``boundary`` is
+        none of the values above, when ``depth`` is below 0, when a point is
+        not finite, or when all the points are at one place
+
     """
     if not 0 < stop_fraction <= 1:
         error_message = f"stop_fraction not in (0, 1]: {stop_fraction}"
         raise ValueError(error_message)
     positions = np.asarray(points.points)
-    # a copy: the point cloud of the caller is left untouched
-    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
+    # the samples of iPSR: the points in the same cell of the finest depth,
+    # merged (the solver does the same with the points and normals it gets, but
+    # copies of a point count once there)
+    unit, _, size = _to_cube(positions, scale)
+    group, count = np.unique(
+        encode(_cells(unit, 1 << min(max(depth, 0), 20))),
+        return_inverse=True, return_counts=True)[1:]
+    samples = np.stack([np.bincount(group, a) for a in positions.T], 1) / \
+        count[:, None]
+
+    # a new cloud: the one of the caller is left untouched
+    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(samples))
     current = initial_normal(cloud, method=init_method, seed=seed)
-    kd_tree = sp.spatial.KDTree(positions)
+    kd_tree = sp.spatial.KDTree(samples)
     # added to the distances when weighted, whatever the unit of the points
-    epsilon = 1e-6 * scale * np.ptp(positions, axis=0).max()
+    epsilon = 1e-6 * size
 
     def reconstruct(
         normals: np.ndarray, weight: float = point_weight, *,
         last: bool = False,
     ) -> o3d.geometry.TriangleMesh:
         vertices, triangles, _ = poisson_reconstruction(
-            positions, normals, depth=depth, point_weight=weight,
+            positions, normals[group], depth=depth, point_weight=weight,
             scale=scale, boundary=boundary, densities=False,
             fewer_triangles=last,
         )
@@ -155,10 +179,10 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
 
         mesh = reconstruct(current)
         meshes.append(mesh)
-        normals.append(current)
+        normals.append(current[group])
 
-        # with most of the points, the votes of all the sides cancel out
-        k = min(k_neighbors, max(len(positions) // 2, 1))
+        # with a larger part of the samples, the votes of several sides mix
+        k = min(k_neighbors, max(len(samples) // 16, 1))
 
         surfaces_normals = calculate_surfaces_normals(mesh)
         distances, neighbors = kd_tree.query(
@@ -173,7 +197,7 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
         # the distance when weighted
         weights = 1 / (distances + epsilon) if weighted else \
             np.ones_like(distances)
-        votes = _rows(neighbors, weights, len(positions)).T
+        votes = _rows(neighbors, weights, len(samples)).T
         new_normals = votes @ surfaces_normals
 
         # a sample keeps its normal when it gets no vote, or votes which cancel
@@ -210,7 +234,7 @@ def iterative_poisson_reconstruction(  # noqa: PLR0913
             np.asarray(mesh.triangles)[:, ::-1],
         )
     meshes.append(mesh)
-    normals.append(current)
+    normals.append(current[group])
 
     return meshes, normals
 
@@ -219,6 +243,7 @@ class IPSR(_SolverCLI):
     """iPSR around the NumPy Poisson solver, used as a black box."""
 
     function = staticmethod(iterative_poisson_reconstruction)
+    saved = ("mesh.ply", "normals.ply")
 
     @classmethod
     def parser_handler(cls, parser: argparse.ArgumentParser) -> None:
@@ -237,33 +262,35 @@ class IPSR(_SolverCLI):
 
         parser.add_argument(
             "--max-iter", "-i",
-            type=int, default=cls.default("max_iter"),
+            type=number(int, 0), default=cls.default("max_iter"),
             help="Maximum number of iterations (default: %(default)s)",
         )
         parser.add_argument(
             "--k-neighbors", "-k",
-            type=int, default=cls.default("k_neighbors"),
-            help="Number of neighbors to consider (default: %(default)s)",
+            type=number(int, 1), default=cls.default("k_neighbors"),
+            help="Number of the nearest samples to which every triangle adds "
+            "its normal (default: %(default)s)",
         )
         parser.add_argument(
             "--threshold",
-            type=float, default=cls.default("threshold"),
+            type=number(float, 0), default=cls.default("threshold"),
             help="Threshold for convergence, on the mean of the largest "
             "normal changes, see --stop-fraction (default: %(default)s)",
         )
         parser.add_argument(
             "--stop-fraction",
-            type=float, default=cls.default("stop_fraction"),
+            type=fraction, default=cls.default("stop_fraction"),
             help="Part of the normals, the ones which change the most, which "
-            "--threshold looks at, from 0 to 1. A larger one stops earlier: "
-            "0.01 is faster than the 0.001 of iPSR with about the same "
-            "result, much larger ones often stop too early "
+            "--threshold looks at, above 0 and at most 1. A larger one stops "
+            "earlier: 0.01 is faster than the 0.001 of iPSR with about the "
+            "same result, much larger ones often stop too early "
             "(default: %(default)s)",
         )
 
         parser.add_argument(
             "--final-point-weight", "-fpw",
-            type=float, default=cls.default("final_point_weight"),
+            type=number(float, 0),
+            default=cls.default("final_point_weight"),
             help="Screening weight of the final mesh only; for noisy points, "
             "a lower one than the point weight, e.g. 2 (default: the point "
             "weight; for fused, at most 2 when it finds noise)",
@@ -277,12 +304,12 @@ class IPSR(_SolverCLI):
         parser.add_argument(
             "--save-iters", "-s",
             action="store_true",
-            help="Save intermediate iterations meshes and normals",
+            help="Save intermediate iteration meshes and normals",
         )
 
         parser.add_argument(
             "--seed",
-            type=int, default=cls.default("seed"),
+            type=number(int, 0), default=cls.default("seed"),
             help="Seed of the random and heuristic initial normals "
             "(default: not reproducible)",
         )
