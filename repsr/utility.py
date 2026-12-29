@@ -16,6 +16,9 @@ methods.
 - estimate_noise(positions: np.ndarray, *, closed: bool = True, \
 neighbors: int = 20, samples: int = 3000) -> float:
     Standard deviation of the noise of the points.
+- has_light_noise(positions: np.ndarray, normals: np.ndarray, \
+neighbors: int = 16, samples: int = 1500) -> bool:
+    Whether there is noise smaller than the distance between the points.
 - calculate_triangle_centroids(mesh: o3d.geometry.TriangleMesh) -> np.ndarray:
     Calculates the centroid of each triangle in the mesh.
 - calculate_surfaces_normals(mesh: o3d.geometry.TriangleMesh) -> np.ndarray:
@@ -391,13 +394,76 @@ def estimate_noise(
     start = min(start.mean(), 1.5 * np.median(start))
     noise = _noise_of_layer(tree, probe, start, neighbors)
     if closed and noise > 0:
-        seen = _noise_of_layer(
-            tree, probe, start, neighbors, _visibility_normal(positions))
+        seen = _noise_of_side(tree, probe, start, neighbors)
         if seen > 0:
             noise = seen
         elif noise > most:   # the distance of the two sides, not noise
             noise = 0.0
     return float(min(noise, most))
+
+
+def has_light_noise(
+        positions: np.ndarray,
+        normals: np.ndarray,
+        neighbors: int = 16,
+        samples: int = 1500,
+) -> bool:
+    """Whether there is noise smaller than the distance between the points.
+
+    :func:`estimate_noise` does not find it, because such points still look
+    like a surface. But not like a smooth one: a quadric which is fitted to a
+    point and its nearest neighbours leaves about the noise.
+
+    Parameters
+    ----------
+    positions : np.ndarray
+        ``(n, 3)`` points, without outliers
+    normals : np.ndarray
+        ``(n, 3)`` unit normals. Only neighbours with similar normals count,
+        not the other side of a thin wall, so the two sides need opposite
+        ones. With random ones no noise is found
+    neighbors : int, optional
+        Number of points in a patch, by default 16
+    samples : int, optional
+        Number of patches, by default 1500
+
+    Returns
+    -------
+    bool
+        True when more than 12% of the width of a patch (the root mean square
+        distance of its points from their centre) is left, in half of the
+        patches. This is noise of about 0.2 times the distance between the
+        points, but the detail of a sparse cloud can look the same
+
+    """
+    if len(positions) < neighbors:
+        return False
+    probe = np.random.default_rng(0).permutation(len(positions))[:samples]
+    near = sp.spatial.KDTree(positions).query(
+        positions[probe], neighbors, workers=-1)[1]
+    same = 0.5   # cosine of two normals, not over an edge or through a wall
+    used = np.einsum("ijk,ik->ij", normals[near], normals[probe]) > same
+    enough = used.sum(1) >= 0.75 * neighbors
+    few = 0.1   # with random normals, some patches agree by chance
+    if enough.mean() < few:
+        return False
+    # 1 for the neighbours which count, 0 for the others
+    near, used = near[enough], used[enough].astype(np.float64)
+    count = used.sum(1)[:, None]
+
+    around = positions[near] - positions[near[:, :1]]
+    around -= (np.einsum("ij,ijk->ik", used, around) / count)[:, None]
+    around *= used[..., None]
+    # the heights over the plane of a patch, and the two other coordinates
+    axes = np.linalg.eigh(around.transpose(0, 2, 1) @ around)[1]
+    z, u, v = np.moveaxis(around @ axes, -1, 0)
+    width = np.sqrt(np.sum(u * u + v * v, 1, keepdims=True) / count)
+    z, u, v = (a / np.maximum(width, 1e-300) for a in (z, u, v))
+    quadric = np.stack([used, u, v, u * u, u * v, v * v], 2)
+    left = z[..., None] - quadric @ (np.linalg.pinv(quadric) @ z[..., None])
+    noise = np.sqrt(np.sum(left ** 2, (1, 2)) / (count[:, 0] - 6))
+    light = 0.12
+    return bool(np.median(noise) > light)
 
 
 def _count_neighbors(
@@ -410,18 +476,18 @@ def _count_neighbors(
 
     Only the ones on the same side if there are normals.
     """
-    positions = tree.data
-    some = probe[:max(int(2e6 / tree.query_ball_point(
-        positions[probe[:100]], r, return_length=True).mean()), 100)]
-    found = tree.query_ball_point(positions[some], r, workers=-1)
-    i = np.repeat(some, [len(j) for j in found])
-    j = np.concatenate(found).astype(np.int64)
-    apart = np.sum((positions[i] - positions[j]) ** 2, 1)
-    counted = apart > 0   # not the point itself
+    points = tree.data[probe]
+    # at most about two million neighbours
+    points = points[:max(int(2e6 / tree.query_ball_point(
+        points[:100], r, return_length=True).mean()), 100)]
+    pairs = sp.spatial.KDTree(points).sparse_distance_matrix(
+        tree, r, output_type="ndarray")
+    counted = pairs["v"] > 0   # not the point itself
     if normals is not None:
-        counted &= np.einsum("ij,ij->i", normals[i], normals[j]) > 0
-    near = apart <= r * r / 4
-    return counted.sum() / len(some), (counted & near).sum() / len(some)
+        counted &= np.einsum(
+            "ij,ij->i", normals[probe[pairs["i"]]], normals[pairs["j"]]) > 0
+    near = pairs["v"] <= r / 2
+    return counted.sum() / len(points), (counted & near).sum() / len(points)
 
 
 def _noise_of_layer(
@@ -457,6 +523,25 @@ def _noise_of_layer(
     a = np.geomspace(0.1, 100, 1000)
     return r / np.sqrt(2) / np.interp(
         -far / near, -expected(a) / expected(a / 2), a)
+
+
+def _noise_of_side(
+        tree: sp.spatial.KDTree, probe: np.ndarray, r: float, neighbors: int,
+) -> float:
+    """Noise of a closed surface: the neighbours on the same side count.
+
+    The visibility normals are those of a part of the points, as the initial
+    normals of fused. On a thin wall, the nearest one of these can be on the
+    other side: when there seems to be no noise, those of all the points.
+    """
+    positions = tree.data
+    part = max(20000, len(positions) // 10)
+    noise = _noise_of_layer(
+        tree, probe, r, neighbors, _visibility_normal(positions, most=part))
+    if noise == 0 and len(positions) > part:
+        noise = _noise_of_layer(
+            tree, probe, r, neighbors, _visibility_normal(positions))
+    return noise
 
 
 def _neighborhoods(

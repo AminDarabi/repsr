@@ -24,7 +24,7 @@ Before the release:
 
 **[Amin Darabi](https://orcid.org/0009-0006-9199-7353)** · Technical report, not peer reviewed · December 2026
 
-> **This is a draft.** The numbers are from version 0.4.0. The figures and the table which are marked TODO are planned, but not measured yet. Just before the release, all the numbers will be measured once more with the same version of the code.
+> **This is a draft.** The numbers are from version 0.4.0. Version 0.4.1 gives the same results on all the clouds of sections 5.2 and 5.3, except for smoother final meshes on low noise, and it measures the noise faster: on the clouds with medium and high noise, it takes 1.8 s and 1.5 s instead of 2.1 s and 2.0 s (table 5). The figures and the table which are marked TODO are planned, but not measured yet. Just before the release, all the numbers will be measured once more with the same version of the code.
 
 ## Abstract
 Poisson surface reconstruction (PSR) turns points with normals into a surface. Iterative PSR (iPSR) does not need the normals: it reconstructs a surface, takes better normals from it, and repeats. This works well on clean points. But every iteration starts from scratch, the octree depth has to be chosen by hand for noisy points, and many outliers break the reconstruction. We present *fused iPSR*. It runs the loop inside the Poisson solver, and builds everything that depends only on the positions of the points once. It measures the noise of the points and chooses the octree depth from it. And it finds the points which are not on the surface and leaves them out. Fused iPSR is part of repsr, an open implementation of PSR and iPSR in Python, which needs no GPU and no training. We compare it with our own implementation of iPSR, and switch off its parts one at a time to see what each of them brings. On 20 scans, both reach about the same overlap with the true shape (82.8% and 82.5%), and fused iPSR takes 1.0 s on average instead of 4.4 s. On 10 scans with outliers, it reaches 88% instead of 21%. On 19 clouds with strong noise, 94.5% of its normals are on the correct side, and 80.0% of those of iPSR. With the depth which fused iPSR found, iPSR reaches 94.2%.
@@ -111,6 +111,8 @@ Three rules avoid false alarms:
 
 The loop then uses the largest depth whose cells are at least $1.6\sigma$ wide. The final mesh is one depth finer, with a screening weight of at most 2: it shows more detail, but does not follow every point.
 
+Light noise, less than about 0.75 times the distance between the points, does not change these numbers of neighbors, and needs no larger cells. But it makes the final mesh rough. So in clouds of at least 10,000 points, we also fit a quadric to 1,500 points, each with those of its 15 nearest neighbors whose first normals are similar. If what is left (root mean square) is more than 12% of the root mean square distance of these points from their center, in half of the patches, the final mesh gets a screening weight of at most 2, too. In smaller clouds, the detail of a shape can leave as much as noise does. Where the finest cells hold several points, light noise is averaged out, and the weight stays.
+
 ### 4.3 Outliers are left out
 A point is a candidate when its 8th neighbor is more than 3 times farther away than usual (the median). But a part of the surface with few points has such points too. So a candidate is only left out in two cases:
 
@@ -187,7 +189,8 @@ On the 10 scans with outliers, fused iPSR reaches an IoU of 88%, and iPSR 21%.
 | Peak memory, medium noise | 230 MB | 302 MB |
 
 - **Clean points, low noise and uneven density** are handled well by both. One shape, `column_head`, stays at 77 to 83%. Without it, fused iPSR is at 99.2% or more on every cloud. This shape is made of overlapping parts: about a fifth of its points are on an inner surface buried under the ornaments, and their true normals point into the solid.
-- **Noise:** the smaller depth matters most, also for iPSR. When it gets this depth, it is about as good as fused iPSR; with its default depth it is much worse. So what fused iPSR adds on noisy points is that it finds the depth by itself. With the smaller depth, both methods reach 98% on 14 of the 19 clouds with medium noise and on 10 of those with high noise. On 21 of these 38 clouds, iPSR with the given depth is also faster, because fused iPSR first has to measure the noise.
+- **Low noise** hardly changes the normals of the points, but the final mesh gets rough. The lower screening weight (section 4.2, since version 0.4.1) makes it smoother: the mean cosine between its normals and the true ones, without their sign, rises from 0.89 to 0.96. This rule does not change any other cloud of tables 3 and 4.
+- **Medium and high noise:** the smaller depth matters most, also for iPSR. When it gets this depth, it is about as good as fused iPSR; with its default depth it is much worse. So what fused iPSR adds on noisy points is that it finds the depth by itself. With the smaller depth, both methods reach 98% on 14 of the 19 clouds with medium noise and on 10 of those with high noise. On 21 of these 38 clouds, iPSR with the given depth is also faster, because fused iPSR first has to measure the noise.
 - **The start** matters little for fused iPSR. From random normals, the means change by at most 0.8 points on the clean, medium and high noise clouds, and on the 20 scans.
 
 > **Figure 3 (TODO). Depth and noise.** Correct normals against the noise, for iPSR at depths 5 to 10 and for fused iPSR. Next to it, the measured noise against the true one.

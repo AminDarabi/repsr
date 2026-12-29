@@ -56,6 +56,7 @@ from repsr.utility import (
     InitMethod,
     estimate_noise,
     find_outliers,
+    has_light_noise,
     initial_normal,
 )
 
@@ -204,7 +205,10 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         Standard deviation of the noise of the points, in their unit, by
         default None (:func:`repsr.utility.estimate_noise`, one value for
         the whole cloud). The cells of the iterations are at least 1.6 times
-        as wide, and the final mesh is reconstructed one depth finer. With 0,
+        as wide, and the final mesh is reconstructed one depth finer. Without
+        it, noise which is smaller than the distance between the points
+        (:func:`repsr.utility.has_light_noise`) only lowers the screening
+        weight of the final mesh, in clouds of at least 10,000 points. With 0,
         only ``depth`` and the density of the points limit the depth
     keep_outliers : bool, optional
         Use all the points, by default False: the ones which are not on the
@@ -246,11 +250,9 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
     used[outliers] = cKDTree(x[~outliers]).query(x[outliers])[1]
     x = x[~outliers]
 
+    given = noise is not None
     noise, depth, final_depth = _limit_depth(
         x, noise, depth, scale, closed=boundary == "dirichlet")
-    if final_point_weight is None:
-        final_point_weight = min(point_weight, 2.0) if noise > 0 \
-            else point_weight
 
     systems = partial(
         _Problem, x, full_depth=full_depth, samples_per_node=samples_per_node,
@@ -261,6 +263,14 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         o3d.utility.Vector3dVector(problem.samples))
     normals = initial_normal(cloud, method=init_method, seed=seed,
                              most=max(20000, len(problem.samples) // 10))
+    if final_point_weight is None:
+        # The detail of a small cloud looks like light noise, and where cells
+        # hold several points, light noise is averaged out.
+        few, several = 10000, 2
+        noisy = noise > 0 or (
+            not given and len(x) >= few and problem.count.mean() < several
+            and has_light_noise(problem.samples, normals))
+        final_point_weight = min(point_weight, 2.0) if noisy else point_weight
 
     found = f"depth {problem.finest}"
     if noise > 0:

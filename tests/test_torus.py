@@ -41,6 +41,7 @@ from repsr.utility import (
     InitMethod,
     estimate_noise,
     find_outliers,
+    has_light_noise,
     in_threads,
     normals_point_inward,
     signed_volume,
@@ -937,6 +938,14 @@ class TestNoise:
         both += 0.08 * rng.normal(size=(20000, 3))
         assert estimate_noise(both) / 0.08 == pytest.approx(0.8, abs=0.5)
 
+    def test_estimate_noise_of_a_wall_with_many_points(self) -> None:
+        """The visibility of a part of the points can mix up its sides."""
+        rng, noise = np.random.default_rng(0), 0.01
+        wall = rng.uniform(-1, 1, (60000, 3))
+        wall[:, 2] = np.where(wall[:, 2] > 0, 0.015, -0.015)
+        wall += noise * rng.normal(size=wall.shape)
+        assert estimate_noise(wall) / noise == pytest.approx(0.5, abs=0.1)
+
     def test_estimate_noise_of_thinned_points(self) -> None:
         """One point per voxel: they fill a layer of noise evenly.
 
@@ -988,6 +997,62 @@ class TestNoise:
         for others in (np.zeros((500, 3)), np.zeros((12000, 3)), ground):
             assert estimate_noise(np.concatenate(
                 [noisy, others])) == pytest.approx(NOISE, rel=0.12)
+
+    @pytest.mark.parametrize("n", [300, 3000, 30000])
+    def test_light_noise(self, n: int) -> None:
+        """Noise of 0.3 times the distance between the points, not of 0.1."""
+        x, normals = torus(n)
+        distance = 2 * np.pi * np.sqrt(MAJOR * MINOR / n)
+        moved = distance * np.random.default_rng(1).normal(size=x.shape)
+        found = [has_light_noise(x + noise * moved, normals)
+                 for noise in (0, 0.1, 0.3, 0.6)]
+        assert found == [False, False, True, True]
+
+    def test_no_light_noise(self, points: np.ndarray) -> None:
+        """Edges, thin walls and points without normals are no noise."""
+        rng = np.random.default_rng(0)
+        face = rng.integers(3, size=4000)
+        normals = np.eye(3)[face] * rng.choice([-1, 1], (4000, 1))
+        box = rng.uniform(-1, 1, (4000, 3))
+        box[normals != 0] = normals[normals != 0]
+        assert not has_light_noise(box, normals)
+        wall = rng.uniform(-1, 1, (4000, 3))
+        normals = np.sign(wall) * [0, 0, 1]
+        for distance in (0.02, 0.04, 0.08):   # of the two sides
+            wall[:, 2] = distance / 2 * normals[:, 2]
+            assert not has_light_noise(wall, normals)
+        assert not has_light_noise(points[:10], np.ones((10, 3)))
+        points = points[:3000] + 0.02 * rng.normal(size=(3000, 3))
+        for _ in range(40):
+            normals = rng.normal(size=points.shape)
+            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+            assert not has_light_noise(points, normals)
+
+    @pytest.mark.parametrize(("n", "noise", "options", "expected"), [
+        (10000, 0.0, {}, 10.0),
+        (10000, 0.3, {}, 2.0),
+        (10000, 0.3, {"point_weight": 1.0}, 1.0),
+        (10000, 0.3, {"final_point_weight": 4.0}, 4.0),
+        (10000, 0.3, {"noise": 0.0}, 10.0),
+        (9999, 0.3, {}, 10.0),
+        (10000, 0.6, {"depth": 5}, 10.0),
+    ])
+    def test_light_noise_changes_the_final_mesh(
+        self, n: int, noise: float, options: dict[str, float], expected: float,
+    ) -> None:
+        """Only its screening weight: the depth stays the same.
+
+        Not for few points, and not when the cells hold several of them.
+        """
+        points = torus(n)[0]
+        moved = np.random.default_rng(1).normal(size=points.shape)
+        distance = 2 * np.pi * np.sqrt(MAJOR * MINOR / len(points))
+        with mock.patch("repsr.fused._Problem", wraps=_Problem) as problem:
+            repsr.fused_iterative_reconstruction(
+                cloud(points + noise * distance * moved), **options)
+        built = [call.kwargs for call in problem.call_args_list]
+        assert {used["depth"] for used in built} == {options.get("depth", 10)}
+        assert built[-1]["point_weight"] == expected
 
     def test_find_outliers(
         self, points: np.ndarray, stray: np.ndarray, noisy: np.ndarray,
@@ -1111,6 +1176,7 @@ class TestNoise:
         ({"point_weight": 1.0}, [(5, 1.0), (6, 1.0)]),
         ({"final_point_weight": 4.0}, [(5, 10.0), (6, 4.0)]),
         ({"boundary": "neumann"}, [(5, 10.0), (6, 2.0)]),
+        ({"noise": NOISE}, [(5, 10.0), (6, 2.0)]),
         ({"noise": 0.0}, [(10, 10.0)]),
     ])
     def test_systems_of_noisy_points(
