@@ -430,10 +430,10 @@ def has_light_noise(
     Returns
     -------
     bool
-        True when more than 12% of the width of a patch (the root mean square
-        distance of its points from their centre) is left, in half of the
-        patches. This is noise of about 0.2 times the distance between the
-        points, but the detail of a sparse cloud can look the same
+        True when more than 10% of the width of a patch (the root mean square
+        distance of its points from their centre) is left, in three quarters
+        of the patches. This is noise of about 0.2 times the distance between
+        the points, but the detail of a sparse cloud can look the same
 
     """
     if len(positions) < neighbors:
@@ -462,8 +462,10 @@ def has_light_noise(
     quadric = np.stack([used, u, v, u * u, u * v, v * v], 2)
     left = z[..., None] - quadric @ (np.linalg.pinv(quadric) @ z[..., None])
     noise = np.sqrt(np.sum(left ** 2, (1, 2)) / (count[:, 0] - 6))
-    light = 0.12
-    return bool(np.median(noise) > light)
+    # Noise is in all the patches. Fine detail, or a thin wall whose two sides
+    # have the same normals by mistake, is only in a part of them.
+    light, part = 0.1, 0.25
+    return bool(np.quantile(noise, part) > light)
 
 
 def _count_neighbors(

@@ -13,7 +13,7 @@ from .ipsr import iterative_poisson_reconstruction
 from .psr import poisson_reconstruction
 from .utility import calculate_triangle_centroids, initial_normal
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __author__ = "Amin Darabi"
 
 # in the order of the website

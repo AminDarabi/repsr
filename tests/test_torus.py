@@ -1021,6 +1021,10 @@ class TestNoise:
         for distance in (0.02, 0.04, 0.08):   # of the two sides
             wall[:, 2] = distance / 2 * normals[:, 2]
             assert not has_light_noise(wall, normals)
+        # both sides point up in a part of the wall: wrong first normals
+        wall[:, 2], part = 0.02 * normals[:, 2], -0.4
+        normals[wall[:, 0] < part, 2] = 1
+        assert not has_light_noise(wall, normals)
         assert not has_light_noise(points[:10], np.ones((10, 3)))
         points = points[:3000] + 0.02 * rng.normal(size=(3000, 3))
         for _ in range(40):
