@@ -62,7 +62,7 @@ In octree cells smaller than the noise, the surface follows the noise and its no
 - the cells of the iterations are at least 1.6 times as wide as the standard deviation of the noise;
 - the final mesh is one octree depth finer, with a screening weight of at most 2.
 
-Light noise, between about 0.2 and 0.75 times the distance between the points, needs no larger cells. Then only the final mesh changes: its screening weight is at most 2. `fused` only looks for light noise in clouds of at least 10,000 points, because the detail of a smaller one can look the same. If fine detail of a larger one gets lost, `-fpw 10` brings it back.
+Light noise, between about 0.2 and 0.75 times the distance between the points, needs no larger cells. Often only the final mesh changes then: its screening weight is at most 2. But on scans, noise from about 0.4 times this distance on is mostly found like stronger noise, and measured about 1.1 to 1.4 times too high. Then the cells get larger, too, and a smaller `--noise` can bring back thin parts. `fused` only looks for light noise in clouds of at least 10,000 points, because the detail of a smaller one can look the same. If fine detail of a larger one gets lost, `-fpw 10` brings it back.
 
 The progress bar shows the depth and the noise. The estimate is one number for the whole cloud, and it can be wrong. Give the standard deviation yourself with `--noise` then:
 - a larger value when the surface is still rough. The estimate is good for Gaussian noise which is larger than about 0.75 times the distance between the points. It can be much too low when the points fill a layer around the surface evenly;

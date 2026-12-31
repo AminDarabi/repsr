@@ -328,14 +328,19 @@ def estimate_noise(
     surface, when there seems to be noise, the neighbours are counted again,
     only the ones whose visibility normal agrees with that of the point: the
     two sides of a thin wall are not one layer of noise. When these show no
-    noise, the first result stays, unless it comes from a thin wall (below).
+    noise, there are three cases. A first result above the limit for a thin
+    wall (below) is the distance of its two sides: there is no noise. In a
+    small cloud the balls are large: if the neighbourhoods are thinner than in
+    a layer of noise, there is less noise than such balls can tell. They find
+    1.1 to 2 times too much, so below 10,000 points the first result is
+    divided by 1.4. Else it stays: an open surface is seen from both sides.
 
     The shape of the neighbourhoods tells two other cases. Points close to the
     plane of their nearest neighbours have no noise, whatever their pattern
     (the lines of a scan change the numbers above). And when the heights over
     the plane of more neighbours are in two groups, the two sides of a thin
-    wall, the noise is small compared with the distance of the groups, or 0
-    when one side alone shows none.
+    wall, the noise is at most a quarter of the distance of the groups, or 0
+    when the first result is above that and one side alone shows none.
 
     Parameters
     ----------
@@ -370,8 +375,10 @@ def estimate_noise(
     if len(positions) <= neighbors:
         return 0.0
     order = np.random.default_rng(0).permutation(len(positions))
-    thin = 0.35   # of a surface: 0 for a plane, over 0.5 in a layer of noise
-    if _neighborhoods(positions[order], 9)[0] < thin:
+    # thickness of the neighbourhoods: 0 for a plane, over 0.5 in a layer
+    thin, thick = 0.35, 0.47
+    thickness = _neighborhoods(positions[order], 9)[0]
+    if thickness < thin:
         return 0.0
     tree = sp.spatial.KDTree(positions)
     probe = order[:samples]
@@ -395,10 +402,12 @@ def estimate_noise(
     noise = _noise_of_layer(tree, probe, start, neighbors)
     if closed and noise > 0:
         seen = _noise_of_side(tree, probe, start, neighbors)
-        if seen > 0:
+        few = 10000
+        # the first result can also be the distance of two sides, not noise
+        if seen > 0 or noise > most:
             noise = seen
-        elif noise > most:   # the distance of the two sides, not noise
-            noise = 0.0
+        elif thickness < thick and len(positions) < few:
+            noise /= 1.4   # less than balls of this size can tell
     return float(min(noise, most))
 
 
@@ -410,9 +419,9 @@ def has_light_noise(
 ) -> bool:
     """Whether there is noise smaller than the distance between the points.
 
-    :func:`estimate_noise` does not find it, because such points still look
-    like a surface. But not like a smooth one: a quadric which is fitted to a
-    point and its nearest neighbours leaves about the noise.
+    :func:`estimate_noise` often does not find it, because such points still
+    look like a surface. But not like a smooth one: a quadric which is fitted
+    to a point and its nearest neighbours leaves about the noise.
 
     Parameters
     ----------
@@ -420,8 +429,10 @@ def has_light_noise(
         ``(n, 3)`` points, without outliers
     normals : np.ndarray
         ``(n, 3)`` unit normals. Only neighbours with similar normals count,
-        not the other side of a thin wall, so the two sides need opposite
-        ones. With random ones no noise is found
+        not the other side of a thin wall. So the two sides need opposite
+        ones: those at the end of the iterations, not the first ones. No
+        noise is found when fewer than half of the patches have enough of
+        them: the detail of the shape is as fine as the points
     neighbors : int, optional
         Number of points in a patch, by default 16
     samples : int, optional
@@ -444,8 +455,8 @@ def has_light_noise(
     same = 0.5   # cosine of two normals, not over an edge or through a wall
     used = np.einsum("ijk,ik->ij", normals[near], normals[probe]) > same
     enough = used.sum(1) >= 0.75 * neighbors
-    few = 0.1   # with random normals, some patches agree by chance
-    if enough.mean() < few:
+    half = 0.5
+    if enough.mean() < half:
         return False
     # 1 for the neighbours which count, 0 for the others
     near, used = near[enough], used[enough].astype(np.float64)

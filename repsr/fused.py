@@ -205,11 +205,11 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         Standard deviation of the noise of the points, in their unit, by
         default None (:func:`repsr.utility.estimate_noise`, one value for
         the whole cloud). The cells of the iterations are at least 1.6 times
-        as wide, and the final mesh is reconstructed one depth finer. Without
-        it, noise which is smaller than the distance between the points
-        (:func:`repsr.utility.has_light_noise`) only lowers the screening
-        weight of the final mesh, in clouds of at least 10,000 points. With 0,
-        only ``depth`` and the density of the points limit the depth
+        as wide, and the final mesh is reconstructed one depth finer. When
+        none is found, light noise (:func:`repsr.utility.has_light_noise`)
+        only lowers the screening weight of the final mesh, in clouds of at
+        least 10,000 points. With 0, only ``depth`` and the density of the
+        points limit the depth
     keep_outliers : bool, optional
         Use all the points, by default False: the ones which are not on the
         surface (:func:`repsr.utility.find_outliers`) are left out, and take
@@ -263,14 +263,6 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         o3d.utility.Vector3dVector(problem.samples))
     normals = initial_normal(cloud, method=init_method, seed=seed,
                              most=max(20000, len(problem.samples) // 10))
-    if final_point_weight is None:
-        # The detail of a small cloud looks like light noise, and where cells
-        # hold several points, light noise is averaged out.
-        few, several = 10000, 2
-        noisy = noise > 0 or (
-            not given and len(x) >= few and problem.count.mean() < several
-            and has_light_noise(problem.samples, normals))
-        final_point_weight = min(point_weight, 2.0) if noisy else point_weight
 
     found = f"depth {problem.finest}"
     if noise > 0:
@@ -290,6 +282,15 @@ def fused_iterative_reconstruction(  # noqa: PLR0913
         normals = new
         if top.mean() < threshold:
             break
+
+    if final_point_weight is None:
+        # The detail of a small cloud looks like light noise, and where cells
+        # hold several points, light noise is averaged out.
+        few, several = 10000, 2
+        noisy = noise > 0 or (
+            not given and len(x) >= few and problem.count.mean() < several
+            and has_light_noise(problem.samples, normals))
+        final_point_weight = min(point_weight, 2.0) if noisy else point_weight
 
     # final reconstruction with the final normals (iPSR, Algorithm 1)
     if (final_point_weight, final_depth) != (point_weight, depth):

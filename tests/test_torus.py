@@ -938,6 +938,23 @@ class TestNoise:
         both += 0.08 * rng.normal(size=(20000, 3))
         assert estimate_noise(both) / 0.08 == pytest.approx(0.8, abs=0.5)
 
+    @pytest.mark.parametrize(("n", "factor"), [(9999, 1.4), (10000, 1.0)])
+    def test_estimate_too_little_noise(self, n: int, factor: float) -> None:
+        """The balls are too large for it, and one side alone shows none.
+
+        Two hollow tori side by side. Only in a small cloud the balls are
+        large enough to be wrong.
+        """
+        rng = np.random.default_rng(2)
+        distance = 2 * np.pi * np.sqrt(MAJOR * MINOR / 2500)
+        both = hollow(*torus(5000), 4 * distance, rng)
+        both = np.concatenate([both, both + np.array([4, 0, 0])])
+        both += 0.4 * distance * rng.normal(size=both.shape)
+        both = both[:n]
+        found = estimate_noise(both, closed=False)
+        assert found > 0
+        assert estimate_noise(both) == pytest.approx(found / factor)
+
     def test_estimate_noise_of_a_wall_with_many_points(self) -> None:
         """The visibility of a part of the points can mix up its sides."""
         rng, noise = np.random.default_rng(0), 0.01
@@ -972,7 +989,7 @@ class TestNoise:
     def test_estimate_noise_of_open_surfaces(self, *, closed: bool) -> None:
         """They are seen from both sides."""
         rng = np.random.default_rng(0)
-        points = np.c_[rng.uniform(-1, 1, (10000, 2)), np.zeros(10000)]
+        points = np.c_[rng.uniform(-1, 1, (8000, 2)), np.zeros(8000)]
         points = points + 0.03 * rng.normal(size=points.shape)
         assert estimate_noise(points, closed=closed) == pytest.approx(
             0.03, rel=0.12)
@@ -1007,6 +1024,27 @@ class TestNoise:
         found = [has_light_noise(x + noise * moved, normals)
                  for noise in (0, 0.1, 0.3, 0.6)]
         assert found == [False, False, True, True]
+
+    def test_limits_of_light_noise(self) -> None:
+        """Noise of 0.21 times the distance between the points, not of 0.17."""
+        x, normals = torus(10000)
+        distance = 2 * np.pi * np.sqrt(MAJOR * MINOR / len(x))
+        moved = distance * np.random.default_rng(1).normal(size=x.shape)
+        assert not has_light_noise(x + 0.17 * moved, normals)
+        assert has_light_noise(x + 0.21 * moved, normals)
+
+    @pytest.mark.parametrize(("part", "found"), [(0.4, True), (0.6, False)])
+    def test_light_noise_and_fine_detail(
+        self, part: float, *, found: bool,
+    ) -> None:
+        """Half of the patches need similar normals, else it is detail."""
+        x, normals = torus(3000)
+        rng = np.random.default_rng(1)
+        distance = 2 * np.pi * np.sqrt(MAJOR * MINOR / len(x))
+        rough = x[:, 0] < np.quantile(x[:, 0], part)
+        normals[rough] *= rng.choice([-1, 1], (rough.sum(), 1))
+        x += 0.3 * distance * rng.normal(size=x.shape)
+        assert has_light_noise(x, normals) == found
 
     def test_no_light_noise(self, points: np.ndarray) -> None:
         """Edges, thin walls and points without normals are no noise."""
@@ -1057,6 +1095,17 @@ class TestNoise:
         built = [call.kwargs for call in problem.call_args_list]
         assert {used["depth"] for used in built} == {options.get("depth", 10)}
         assert built[-1]["point_weight"] == expected
+
+    def test_light_noise_of_the_last_normals(self) -> None:
+        """The first ones are often wrong on thin walls."""
+        with mock.patch("repsr.fused.has_light_noise",
+                        return_value=False) as asked:
+            normals = repsr.fused_iterative_reconstruction(
+                cloud(torus(10000)[0]), max_iter=2)[1]
+        # one for every sample, and one for every point
+        np.testing.assert_array_equal(
+            np.unique(asked.call_args.args[1], axis=0),
+            np.unique(normals[-1], axis=0))
 
     def test_find_outliers(
         self, points: np.ndarray, stray: np.ndarray, noisy: np.ndarray,
